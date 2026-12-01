@@ -1,0 +1,208 @@
+//! What `scene.add(...)` accepts, and how a loaded model becomes scene entities.
+
+use thermik_assets::Model;
+use thermik_core::{Camera, DrawLayer, Entity, MeshInstance, Scene, Spin, Transform};
+
+/// The scene being described inside [`App::scene`](crate::App::scene).
+///
+/// Models are recorded here and loaded once the window exists, so the closure cannot fail; a
+/// missing file is reported by [`App::run`](crate::App::run) with the path that was searched.
+pub struct SceneBuilder {
+    pub(crate) scene: Scene,
+    pub(crate) models: Vec<(Entity, ModelSpec)>,
+}
+
+impl SceneBuilder {
+    pub(crate) fn new() -> Self {
+        Self {
+            scene: Scene::new(),
+            models: Vec::new(),
+        }
+    }
+
+    /// Adds an item to the scene and returns the entity that represents it.
+    pub fn add(&mut self, item: impl IntoSceneItem) -> Entity {
+        item.add_to(self)
+    }
+}
+
+/// Something that can be added to a scene with [`SceneBuilder::add`].
+///
+/// Implemented for [`ModelSpec`] and [`CameraSpec`]; the engine adds more kinds as they appear.
+pub trait IntoSceneItem {
+    /// Adds the item and returns its entity.
+    fn add_to(self, scene: &mut SceneBuilder) -> Entity;
+}
+
+/// A model to load, as written by [`model`].
+pub struct ModelSpec {
+    pub(crate) path: String,
+    pub(crate) spin: Option<f32>,
+    pub(crate) layer: i16,
+}
+
+/// A model file, resolved against the example assets directory.
+///
+/// The path may also be absolute, which is how an application points at its own files.
+pub fn model(path: &str) -> ModelSpec {
+    ModelSpec {
+        path: path.to_string(),
+        spin: None,
+        layer: DrawLayer::DEFAULT.0,
+    }
+}
+
+impl ModelSpec {
+    /// Turns the model around its Y axis, in radians per second.
+    pub fn spin(mut self, radians_per_second: f32) -> Self {
+        self.spin = Some(radians_per_second);
+        self
+    }
+
+    /// Draws the model on a layer; higher layers cover lower ones.
+    pub fn layer(mut self, layer: i16) -> Self {
+        self.layer = layer;
+        self
+    }
+}
+
+impl IntoSceneItem for ModelSpec {
+    fn add_to(self, builder: &mut SceneBuilder) -> Entity {
+        let root = builder.scene.spawn();
+        if let Some(radians_per_second) = self.spin {
+            builder.scene.insert(root, Spin::new(radians_per_second));
+        }
+        builder.models.push((root, self));
+        root
+    }
+}
+
+/// A camera, as written by [`camera`].
+pub struct CameraSpec {
+    pub(crate) camera: Camera,
+}
+
+/// The scene's camera, looking at the origin.
+pub fn camera() -> CameraSpec {
+    CameraSpec {
+        camera: Camera::new(),
+    }
+}
+
+impl CameraSpec {
+    /// Places the camera at an eye position, looking at the origin.
+    pub fn at(mut self, x: f32, y: f32, z: f32) -> Self {
+        self.camera = self.camera.at(x, y, z);
+        self
+    }
+}
+
+impl IntoSceneItem for CameraSpec {
+    fn add_to(self, builder: &mut SceneBuilder) -> Entity {
+        builder.scene.add_camera(self.camera)
+    }
+}
+
+/// Spawns the model's nodes under `root`, one entity per drawable primitive.
+///
+/// A node with several primitives gets one entity per primitive as a child of the node, because
+/// one entity carries one mesh and one material.
+pub(crate) fn attach_model(scene: &mut Scene, root: Entity, model: &Model, layer: i16) {
+    let mut node_entities = Vec::with_capacity(model.nodes.len());
+    for node in &model.nodes {
+        let entity = scene.spawn_with_transform(node.transform);
+        node_entities.push(entity);
+
+        for &(mesh, material) in &node.meshes {
+            let drawable = scene.spawn_with_transform(Transform::IDENTITY);
+            scene.insert(drawable, DrawLayer(layer));
+            scene.insert(drawable, MeshInstance { mesh, material });
+            scene.set_parent(drawable, entity);
+        }
+    }
+
+    for (index, node) in model.nodes.iter().enumerate() {
+        for &child in &node.children {
+            if let Some(&child_entity) = node_entities.get(child) {
+                scene.set_parent(child_entity, node_entities[index]);
+            }
+        }
+    }
+    for &root_index in &model.roots {
+        if let Some(&entity) = node_entities.get(root_index) {
+            scene.set_parent(entity, root);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thermik_assets::ModelNode;
+    use thermik_core::{GlobalTransform, MaterialId, MeshId};
+
+    fn two_node_model() -> Model {
+        Model {
+            nodes: vec![
+                ModelNode {
+                    name: "root".to_string(),
+                    transform: Transform::IDENTITY,
+                    meshes: Vec::new(),
+                    children: vec![1],
+                },
+                ModelNode {
+                    name: "cube".to_string(),
+                    transform: Transform::at(1.0, 2.0, 3.0),
+                    meshes: vec![(MeshId(0), MaterialId(0))],
+                    children: Vec::new(),
+                },
+            ],
+            roots: vec![0],
+        }
+    }
+
+    #[test]
+    fn a_model_becomes_one_entity_per_drawable_with_its_layer() {
+        let mut scene = Scene::new();
+        let root = scene.spawn();
+        attach_model(&mut scene, root, &two_node_model(), 4);
+        scene.update_globals();
+
+        let drawables: Vec<Entity> = scene
+            .entities()
+            .filter(|entity| scene.get::<MeshInstance>(*entity).is_some())
+            .collect();
+        assert_eq!(drawables.len(), 1);
+        assert_eq!(scene.get::<DrawLayer>(drawables[0]), Some(&DrawLayer(4)));
+        assert_eq!(
+            scene
+                .get::<MeshInstance>(drawables[0])
+                .map(|instance| instance.mesh),
+            Some(MeshId(0))
+        );
+        let transform = scene.get::<GlobalTransform>(drawables[0]).expect("global");
+        let translation = transform.0.w_axis;
+        assert!((translation.x - 1.0).abs() < 1e-5);
+        assert!((translation.y - 2.0).abs() < 1e-5);
+        assert!((translation.z - 3.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_model_root_is_parented_to_the_entity_that_spins_it() {
+        let mut scene = Scene::new();
+        let root = scene.spawn();
+        attach_model(&mut scene, root, &two_node_model(), 0);
+        scene.update_globals();
+
+        let model_root = scene
+            .entities()
+            .find(|entity| {
+                scene
+                    .get::<thermik_core::Parent>(*entity)
+                    .map(|parent| parent.0)
+                    == Some(root)
+            })
+            .expect("a model node is attached to the spin root");
+        assert!(scene.get::<GlobalTransform>(model_root).is_some());
+    }
+}

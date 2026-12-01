@@ -65,15 +65,15 @@ impl Default for MaterialData {
     }
 }
 
-/// Handle to a mesh in [`Assets`](crate::Assets).
+/// Handle to a mesh in the asset store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MeshId(pub u32);
 
-/// Handle to a material in [`Assets`](crate::Assets).
+/// Handle to a material in the asset store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MaterialId(pub u32);
 
-/// Handle to a texture in [`Assets`](crate::Assets).
+/// Handle to a texture in the asset store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TextureId(pub u32);
 
