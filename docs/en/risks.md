@@ -32,7 +32,7 @@ affects, in the same pull request.
 | 1 | Project name | Repository name, crate names, docs | **Answered: Thermik** |
 | 2 | License: open or closed, commercial terms | Publishing the repository, using dependencies with copyleft terms | **Answered: PolyForm Small Business 1.0.0.** Source-available, free below 100 people and 1M USD revenue, commercial license above. See [licensing](licensing.md) |
 | 3 | ECS: own implementation or an existing crate | Stage 3 | Open |
-| 4 | Math library: `glam` or `nalgebra` | Stage 2 | Open |
+| 4 | Math library: `glam` or `nalgebra` | Stage 2 | **Answered: `glam`.** Rapier exposes glam types through parry, so the scene and the physics world use one vector type and nothing has to be converted at that boundary; `nalgebra` would be a second algebra sitting next to the one rapier already carries. The cost: glam is built for graphics rather than general linear algebra, and it has no dynamically sized matrices. |
 | 5 | First scripting language: Lua or Python | Stage 11 | Open |
 | 6 | Reference engine for comparison (for example Bevy) | [Metrics](metrics.md) targets | Open |
 | 7 | Threshold values for metrics | Exit criteria of stages 7 and 8 | Open, after the first measurements |

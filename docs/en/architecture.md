@@ -109,17 +109,43 @@ memory or reason about the frame.
 | Language | Rust | |
 | Graphics | `wgpu` | Metal on macOS, D3D12/Vulkan elsewhere, WebGPU in the browser |
 | Window and input | `winit` | |
-| Math | `glam` or `nalgebra` | Pick one, see open questions |
+| Math | `glam` | Chosen: rapier exposes glam types, so the scene and the physics world share one vector type |
 | Model loading | glTF (`gltf` crate) | Primary format |
 | Scene | ECS (own or existing) | Decide at the start of stage 3 |
-| Physics | `rapier` | Use it, do not write one |
+| Physics | `rapier3d` | Use it, do not write one; `rapier2d` arrives when 2D needs it |
+| Benchmarks | `criterion`, plus a custom frame-time loop | Criterion's statistics assume a repeated pure call; a frame has a GPU, a present and a clock |
 | Audio | `kira` or `rodio` | Decide during implementation |
 | Shaders | WGSL | Native to `wgpu` |
 | Scripting | see below | |
 
-**Verify:** current library versions and their mutual compatibility at the start of work.
-Versions in the Rust ecosystem move quickly, and different libraries may require different
-versions of `wgpu`, which is the most common source of an unbuildable workspace.
+Versions and their mutual compatibility are pinned in [Pinned versions](#pinned-versions); that
+section, not this table, answers "which version".
+
+## Pinned versions
+
+Checked on 2026-12-01 by building the workspace, by `cargo tree -d` for duplicates and by the
+probe in `crates/thermik-render/examples/probe.rs`. This table is the single source of truth about
+versions: a bump updates it in the same pull request.
+
+| What | Version | Note |
+| --- | --- | --- |
+| Rust, `rust-toolchain.toml` | 1.100.1 | `stable`, released 2026-11-25 |
+| `wgpu` | 30.0.2 | |
+| `winit` | 0.30.13 | 0.31 is still a beta |
+| `rapier3d` | 0.36.1 | brings `parry3d` 0.31.1 and its glam |
+| `gltf` | 1.4.1 | |
+| `glam` | 0.33.12 | Not the newest, see below |
+
+Two things explain why these numbers are not simply "the latest":
+
+- `glam` 0.34.3 exists, but rapier 0.36 reaches glam through `parry3d`, which is on 0.33. A second
+  copy of glam in the tree would put a conversion on every vector that crosses the physics
+  boundary. The engine stays on 0.33.12 until rapier moves; the upgrade is one line here and one
+  in `thermik-core` when it does.
+- `cargo tree -d` lists `objc2`, `block2` and `bitflags` twice: `winit` 0.30 and `wgpu` 30 were
+  built against different `objc2` majors. This is harmless, because the surface is created from a
+  raw window handle and no `objc2` type crosses that boundary. A duplicate that carries a type
+  across a boundary is the kind that matters, and there is none.
 
 ## Escape hatch
 
