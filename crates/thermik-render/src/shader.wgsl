@@ -87,9 +87,11 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 
 /// Depth-only pass for the directional light.
 ///
-/// The vertex is pushed along its normal by a fraction of a shadow texel before projection.
-/// That is the normal-offset bias: it removes acne without detaching the object from the shadow
-/// it casts, which a depth bias alone cannot do at every slope.
+/// The vertex is pushed into the surface along its normal by a fraction of a shadow texel before
+/// projection. Acne comes from a texel storing the depth of a neighbouring point, which on a
+/// slope is closer to the light than the point being shaded; moving the caster away from the
+/// light makes that stored depth larger, so the receiver compares as lit. Pushing it the other
+/// way, toward the light, makes the acne worse.
 @vertex
 fn vs_shadow(input: VertexInput) -> @builtin(position) vec4<f32> {
     var world = object.model * vec4<f32>(input.position, 1.0);
@@ -100,7 +102,7 @@ fn vs_shadow(input: VertexInput) -> @builtin(position) vec4<f32> {
         normal * inverseSqrt(length_squared),
         length_squared > 1e-12,
     );
-    world = vec4<f32>(world.xyz + unit_normal * frame.shadow_normal_offset, 1.0);
+    world = vec4<f32>(world.xyz - unit_normal * frame.shadow_normal_offset, 1.0);
     return frame.light_view_projection * world;
 }
 
