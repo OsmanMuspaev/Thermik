@@ -4,6 +4,12 @@ use std::fmt;
 use std::sync::Arc;
 
 use thermik_platform::Window;
+use wgpu::util::DeviceExt;
+
+use crate::mesh::{self, Vertex};
+
+/// The shader every draw call in this milestone uses.
+const SHADER: &str = include_str!("shader.wgsl");
 
 /// Why the renderer could not be created.
 #[derive(Debug)]
@@ -94,6 +100,9 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
+    pipeline: wgpu::RenderPipeline,
+    vertex_buffer: wgpu::Buffer,
+    vertex_count: u32,
 }
 
 impl Renderer {
@@ -166,6 +175,43 @@ impl Renderer {
 
         surface.configure(&device, &config);
 
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("thermik shader"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("thermik main"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(Vertex::LAYOUT)],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("thermik vertices"),
+            contents: bytemuck::cast_slice(mesh::TRIANGLE),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+
         Ok(Self {
             instance,
             window,
@@ -173,6 +219,9 @@ impl Renderer {
             device,
             queue,
             config,
+            pipeline,
+            vertex_buffer,
+            vertex_count: mesh::TRIANGLE.len() as u32,
         })
     }
 
@@ -240,7 +289,7 @@ impl Renderer {
             });
 
         {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("thermik main pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
@@ -256,6 +305,10 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+
+            pass.set_pipeline(&self.pipeline);
+            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+            pass.draw(0..self.vertex_count, 0..1);
         }
 
         self.queue.submit(Some(encoder.finish()));
