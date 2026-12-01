@@ -9,7 +9,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat3, Mat4, Vec3};
 use thermik_core::{MaterialData, MaterialId, MeshData, MeshId, TextureData, Vertex};
 use wgpu::rwh::{HasDisplayHandle, HasWindowHandle};
 use wgpu::util::DeviceExt;
@@ -529,6 +529,8 @@ impl Renderer {
             id,
             GpuMaterial {
                 base_color: material.base_color,
+                metallic: material.metallic,
+                roughness: material.roughness,
                 bind_group,
             },
         );
@@ -555,7 +557,9 @@ impl Renderer {
                 .ok_or(RenderError::MissingMaterial(item.material))?;
             let uniforms = ObjectUniforms {
                 model: item.transform.to_cols_array_2d(),
+                normal: normal_matrix_uniform(item.transform),
                 base_color: material.base_color,
+                factors: [material.metallic, material.roughness, 0.0, 0.0],
             };
             let offset = index as u64 * self.object_stride as u64;
             self.queue
@@ -841,11 +845,36 @@ fn frame_uniforms(frame: &FrameData<'_>) -> FrameUniforms {
 }
 
 /// The per-object uniforms the vertex and fragment shaders read.
+///
+/// The normal matrix is a 3 by 3 matrix stored as three 16-byte columns, the stride WGSL uses in
+/// the uniform address space.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct ObjectUniforms {
     model: [[f32; 4]; 4],
+    normal: [[f32; 4]; 3],
     base_color: [f32; 4],
+    /// Metallic and roughness factors from the material; the last two are padding.
+    factors: [f32; 4],
+}
+
+/// The matrix that keeps normals perpendicular to the surface under non-uniform scale.
+///
+/// A normal is a covector: it transforms by the inverse transpose of the model's linear part.
+/// Multiplying it by the model matrix, as M2 did, tilts it wrongly whenever the scale differs
+/// per axis, and the lighting follows the wrong direction.
+fn normal_matrix(model: Mat4) -> Mat3 {
+    let linear = Mat3::from_mat4(model);
+    linear.try_inverse().unwrap_or(linear).transpose()
+}
+
+fn normal_matrix_uniform(model: Mat4) -> [[f32; 4]; 3] {
+    let columns = normal_matrix(model).to_cols_array_2d();
+    [
+        [columns[0][0], columns[0][1], columns[0][2], 0.0],
+        [columns[1][0], columns[1][1], columns[1][2], 0.0],
+        [columns[2][0], columns[2][1], columns[2][2], 0.0],
+    ]
 }
 
 struct GpuMesh {
@@ -856,6 +885,8 @@ struct GpuMesh {
 
 struct GpuMaterial {
     base_color: [f32; 4],
+    metallic: f32,
+    roughness: f32,
     bind_group: wgpu::BindGroup,
 }
 
@@ -917,6 +948,28 @@ mod tests {
         let ordered = draw_order(&items);
         let meshes: Vec<u32> = ordered.iter().map(|item| item.mesh.0).collect();
         assert_eq!(meshes, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn the_normal_matrix_stays_perpendicular_under_non_uniform_scale() {
+        let model = Mat4::from_scale_rotation_translation(
+            Vec3::new(3.0, 0.5, 1.7),
+            glam::Quat::from_rotation_y(0.6) * glam::Quat::from_rotation_x(-0.3),
+            Vec3::new(1.0, 2.0, 3.0),
+        );
+        let normal = Vec3::new(0.3, 0.8, 0.2).normalize();
+        let tangent = normal.cross(Vec3::Y).normalize();
+
+        let transformed_normal = normal_matrix(model) * normal;
+        let transformed_tangent = Mat3::from_mat4(model) * tangent;
+
+        assert!(transformed_normal.dot(transformed_tangent).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_singular_model_matrix_leaves_a_finite_normal_matrix() {
+        let matrix = normal_matrix(Mat4::from_scale(Vec3::new(1.0, 0.0, 1.0)));
+        assert!(matrix.to_cols_array().iter().all(|value| value.is_finite()));
     }
 
     #[test]
