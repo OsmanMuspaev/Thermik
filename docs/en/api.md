@@ -85,7 +85,7 @@ Nothing in the prelude requires another crate to be named.
   anchored at compile time to `CARGO_MANIFEST_DIR` of the crate that ships the examples, so
   `cargo run --example load_model` works from any working directory.
 - An absolute path is used as written, which is how an application points at its own files in
-  v0.2.0. A configurable asset root arrives with the asset pipeline.
+  v0.3.0. A configurable asset root arrives with the asset pipeline.
 - A missing file stops the run before the window opens and names the full path that was searched,
   not just the file name.
 
