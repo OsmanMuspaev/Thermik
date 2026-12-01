@@ -2186,6 +2186,7 @@ dependencies = [
  "bytemuck",
  "glam 0.33.12",
  "pollster",
+ "thermik-core",
  "thermik-platform",
  "wgpu",
 ]

@@ -11,7 +11,8 @@ workspace = true
 wgpu = "30.0.2"
 glam = "0.33.12"
 bytemuck = { version = "1.25.2", features = ["derive"] }
-thermik-platform = { path = "../thermik-platform" }
+thermik-core = { path = "../thermik-core" }
 
 [dev-dependencies]
 pollster = "1.0.3"
+thermik-platform = { path = "../thermik-platform" }

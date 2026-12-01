@@ -1,13 +1,10 @@
 //! Renderer, render graph and materials.
 //!
-//! The first milestone keeps this crate deliberately flat: one [`Renderer`] that owns the device,
-//! the surface and one draw call. The render graph, materials and the rest arrive with later
-//! milestones.
+//! M2 keeps one [`Renderer`] that owns the device and the surface and draws an extracted frame:
+//! a camera matrix plus a list of [`DrawItem`]s. The render graph arrives with M4, and the
+//! scene never appears in this crate's API.
 
-mod camera;
-mod mesh;
 mod renderer;
-mod uniforms;
+mod texture;
 
-pub use camera::OrbitCamera;
-pub use renderer::{RenderError, Renderer, RendererError};
+pub use renderer::{DrawItem, FrameData, RenderError, Renderer, RendererError};
