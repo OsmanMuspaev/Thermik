@@ -5,6 +5,7 @@
 
 mod camera;
 mod entity;
+mod light;
 mod mesh;
 mod scene;
 mod time;
@@ -13,6 +14,7 @@ mod world;
 
 pub use camera::Camera;
 pub use entity::Entity;
+pub use light::{attenuation, DirectionalLight, PointLight};
 pub use mesh::{
     MaterialData, MaterialId, MeshData, MeshId, MeshInstance, TextureColorSpace, TextureData,
     TextureId, Vertex,
