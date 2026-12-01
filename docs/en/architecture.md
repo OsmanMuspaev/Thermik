@@ -69,6 +69,10 @@ Rules for crates:
 - **Benchmarks are claims.** A performance statement in the docs must point at a benchmark in
   `benches/`.
 
+In a Cargo workspace `examples/` and `benches/` are not single directories: each crate carries its
+own, and the tree above shows them together for readability. An example that exercises the public
+API lives in `crates/thermik/examples/`; one that measures a single crate lives in that crate.
+
 ## Frame lifecycle
 
 One frame, in order:

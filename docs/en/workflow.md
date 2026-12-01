@@ -61,6 +61,11 @@ On GitHub the same result comes from **squash and merge**: one commit on `dev`, 
 from the pull request title. Squash is the default; rebase-and-merge is acceptable; **merge
 commits are not allowed on `dev`**.
 
+**Before the remote exists**, the loop is the same without the pull and push: create the branch,
+commit, rebase onto `dev` if it moved, merge with `--ff-only`, delete the branch. The branch is
+not optional just because nobody is watching — it is what makes a change separable and
+revertable. Never commit directly to `dev`.
+
 ### Why `dev` is linear
 
 - `git bisect` finds the commit that broke something instead of a merge that contains twenty

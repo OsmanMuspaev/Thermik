@@ -51,12 +51,15 @@ checks itself and has its versions pinned, so no later milestone argues about to
 - [ ] Spike: compatible versions of `wgpu`, `winit`, `rapier`, `gltf`, recorded in
       [architecture](architecture.md#technology-stack)
 - [ ] Spike: GPU timestamp queries on Apple Silicon — available, accurate, what overhead
+- [ ] Probe binary that prints adapter information and supported features, kept next to the
+      renderer so the result can be reproduced
 - [ ] Spike: MetalFX reachable through `wgpu-hal` — yes or no, and at what cost
 - [ ] Decide the math library, `glam` or `nalgebra`; record it in [risks](risks.md#open-questions)
 - [ ] Decide the benchmark harness: criterion, or a custom frame-time loop
 
-**Exit criteria:** `cargo build`, `cargo clippy`, `cargo test` pass; CI is green; the version
-matrix and the math decision are written down.
+**Exit criteria:** `cargo build`, `cargo clippy`, `cargo test` pass; CI is green, or — while no
+remote exists — the exact command sequence CI runs passes locally; the version matrix, the math
+decision and the harness decision are written down.
 
 **What goes wrong here:** picking versions by copying a tutorial, then discovering three crates
 disagree about `wgpu`. That is why the spike comes first and the code second.
