@@ -52,6 +52,14 @@ struct ObjectUniforms {
 @group(2) @binding(0) var base_color_texture: texture_2d<f32>;
 @group(2) @binding(1) var metallic_roughness_texture: texture_2d<f32>;
 @group(2) @binding(2) var base_color_sampler: sampler;
+@group(3) @binding(0) var shadow_map: texture_depth_2d;
+
+// Depth bias for the comparison, in the light camera's normalized depth. The normal offset in
+// the shadow vertex stage removes the acne at the source; this covers the precision left over.
+const SHADOW_DEPTH_BIAS: f32 = 0.0005;
+
+// One texel each way is a 3 by 3 kernel: enough to soften the edge without a second pass.
+const PCF_RADIUS: i32 = 1;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -75,6 +83,59 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     output.world_normal = object.normal_matrix * input.normal;
     output.uv = input.uv;
     return output;
+}
+
+/// Depth-only pass for the directional light.
+///
+/// The vertex is pushed along its normal by a fraction of a shadow texel before projection.
+/// That is the normal-offset bias: it removes acne without detaching the object from the shadow
+/// it casts, which a depth bias alone cannot do at every slope.
+@vertex
+fn vs_shadow(input: VertexInput) -> @builtin(position) vec4<f32> {
+    var world = object.model * vec4<f32>(input.position, 1.0);
+    let normal = object.normal_matrix * input.normal;
+    let length_squared = dot(normal, normal);
+    let unit_normal = select(
+        vec3<f32>(0.0),
+        normal * inverseSqrt(length_squared),
+        length_squared > 1e-12,
+    );
+    world = vec4<f32>(world.xyz + unit_normal * frame.shadow_normal_offset, 1.0);
+    return frame.light_view_projection * world;
+}
+
+/// 1 when the surface is lit, 0 when it is in shadow, with a 3 by 3 soft edge.
+///
+/// Outside the map there is no caster to compare against, so the surface counts as lit; clamping
+/// to the border instead would smear the edge texel across the whole scene.
+fn shadow_factor(world_position: vec3<f32>) -> f32 {
+    let clip = frame.light_view_projection * vec4<f32>(world_position, 1.0);
+    let uv = vec2<f32>(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
+    if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 {
+        return 1.0;
+    }
+    let depth = clip.z;
+    if depth <= 0.0 || depth >= 1.0 {
+        return 1.0;
+    }
+
+    let dimensions = vec2<i32>(textureDimensions(shadow_map));
+    let base = vec2<i32>(uv * vec2<f32>(dimensions));
+    var lit = 0.0;
+    var samples = 0.0;
+    for (var y = -PCF_RADIUS; y <= PCF_RADIUS; y = y + 1) {
+        for (var x = -PCF_RADIUS; x <= PCF_RADIUS; x = x + 1) {
+            let coordinate = clamp(
+                base + vec2<i32>(x, y),
+                vec2<i32>(0),
+                dimensions - vec2<i32>(1),
+            );
+            let stored = textureLoad(shadow_map, coordinate, 0);
+            lit += select(0.0, 1.0, depth - SHADOW_DEPTH_BIAS <= stored);
+            samples += 1.0;
+        }
+    }
+    return lit / samples;
 }
 
 /// Inverse-square falloff with a smooth window that reaches zero at the radius.
@@ -211,7 +272,9 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         let sun = frame.sun;
         let to_light = -sun.direction_intensity.xyz;
         let radiance = sun.color.xyz * sun.direction_intensity.w;
-        color += shade_surface(normal, to_camera, to_light, radiance, albedo, metallic, roughness, f0);
+        // Only the sun casts shadows in M3; point lights are unshadowed.
+        let shadow = shadow_factor(input.world_position);
+        color += shade_surface(normal, to_camera, to_light, radiance, albedo, metallic, roughness, f0) * shadow;
     }
 
     let point_count = min(frame.counts.y, MAX_POINT_LIGHTS);

@@ -41,6 +41,26 @@ const AMBIENT_GROUND: [f32; 3] = [0.025, 0.022, 0.020];
 /// Multiplier on both ambient terms; one value so the whole term can be dimmed at once.
 const AMBIENT_STRENGTH: f32 = 1.0;
 
+/// Side length of the directional shadow map, in texels.
+const SHADOW_MAP_SIZE: u32 = 2048;
+
+/// How far a caster is pushed along its normal during the shadow pass, in shadow texels.
+///
+/// A depth bias alone cannot fix shadow acne without detaching the object from its own shadow:
+/// the correct amount depends on the slope, and the slope is not known per fragment. Moving the
+/// caster along its normal by a couple of texels removes the acne at the source, and the small
+/// constant depth bias below covers what is left.
+const SHADOW_NORMAL_OFFSET_TEXELS: f32 = 2.0;
+
+/// Extra depth bias in the shadow pass, in units of the light's depth range.
+const SHADOW_DEPTH_BIAS: i32 = 2;
+
+/// Slope-scaled depth bias for surfaces seen at a grazing angle by the light.
+const SHADOW_SLOPE_BIAS: f32 = 2.0;
+
+/// Padding added to the light-space bounds so a caster exactly on the border is not clipped.
+const SHADOW_BOUNDS_PADDING: f32 = 1.05;
+
 /// The background the frame starts from.
 const CLEAR_COLOR: wgpu::Color = wgpu::Color {
     r: 0.02,
@@ -227,7 +247,9 @@ pub struct Renderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
+    shadow_pipeline: wgpu::RenderPipeline,
     texture_layout: wgpu::BindGroupLayout,
+    shadow_bind_group: wgpu::BindGroup,
     frame_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
     object_layout: wgpu::BindGroupLayout,
@@ -236,6 +258,7 @@ pub struct Renderer {
     object_capacity: u32,
     object_stride: u32,
     depth: DepthTarget,
+    shadow_map: ShadowMap,
     meshes: HashMap<MeshId, GpuMesh>,
     materials: HashMap<MaterialId, GpuMaterial>,
 }
@@ -317,6 +340,7 @@ impl Renderer {
         let frame_layout = buffer_layout(&device, "thermik frame", false);
         let object_layout = buffer_layout(&device, "thermik object", true);
         let texture_layout = texture_layout(&device);
+        let shadow_layout = shadow_layout(&device);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("thermik shader"),
@@ -329,6 +353,7 @@ impl Renderer {
                 Some(&frame_layout),
                 Some(&object_layout),
                 Some(&texture_layout),
+                Some(&shadow_layout),
             ],
             immediate_size: 0,
         });
@@ -365,6 +390,41 @@ impl Renderer {
             cache: None,
         });
 
+        // The shadow pass draws depth only: no colour target, no fragment stage. Its bind group
+        // layout stops at the object uniforms, so it cannot sample a material by accident.
+        let shadow_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("thermik shadow"),
+                bind_group_layouts: &[Some(&frame_layout), Some(&object_layout)],
+                immediate_size: 0,
+            });
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("thermik shadow"),
+            layout: Some(&shadow_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_shadow"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(VERTEX_LAYOUT)],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: SHADOW_DEPTH_BIAS,
+                    slope_scale: SHADOW_SLOPE_BIAS,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
+
         let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("thermik frame uniforms"),
             size: size_of::<FrameUniforms>() as wgpu::BufferAddress,
@@ -390,6 +450,8 @@ impl Renderer {
         let object_bind_group = object_bind_group(&device, &object_layout, &object_buffer);
 
         let depth = DepthTarget::new(&device, config.width, config.height);
+        let shadow_map = ShadowMap::new(&device);
+        let shadow_bind_group = shadow_bind_group(&device, &shadow_layout, &shadow_map.view);
 
         let factory_window = window.clone();
         let surface_factory = Box::new(
@@ -407,7 +469,9 @@ impl Renderer {
             queue,
             config,
             pipeline,
+            shadow_pipeline,
             texture_layout,
+            shadow_bind_group,
             frame_buffer,
             frame_bind_group,
             object_layout,
@@ -416,6 +480,7 @@ impl Renderer {
             object_capacity,
             object_stride,
             depth,
+            shadow_map,
             meshes: HashMap::new(),
             materials: HashMap::new(),
         })
@@ -471,6 +536,7 @@ impl Renderer {
                 vertex_buffer,
                 index_buffer,
                 index_count: mesh.indices.len() as u32,
+                bounds: Aabb::from_vertices(&mesh.vertices),
             },
         );
     }
@@ -545,10 +611,17 @@ impl Renderer {
         let order = draw_order(frame.items);
         self.ensure_object_capacity(order.len());
 
+        // The shadow camera is fitted to what is drawn this frame, so it follows the scene
+        // instead of a guessed box.
+        let light_space = frame
+            .lights
+            .sun
+            .map(|sun| fit_light_space(scene_bounds(&order, &self.meshes), sun.direction));
+
         self.queue.write_buffer(
             &self.frame_buffer,
             0,
-            bytemuck::bytes_of(&frame_uniforms(frame)),
+            bytemuck::bytes_of(&frame_uniforms(frame, light_space.as_ref())),
         );
         for (index, item) in order.iter().enumerate() {
             let material = self
@@ -599,6 +672,38 @@ impl Renderer {
                 label: Some("thermik frame"),
             });
 
+        if light_space.is_some() {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("thermik shadow pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_map.view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            pass.set_pipeline(&self.shadow_pipeline);
+            pass.set_bind_group(0, &self.frame_bind_group, &[]);
+            for (index, item) in order.iter().enumerate() {
+                let mesh = self
+                    .meshes
+                    .get(&item.mesh)
+                    .ok_or(RenderError::MissingMesh(item.mesh))?;
+                let offset = index as u32 * self.object_stride;
+                pass.set_bind_group(1, &self.object_bind_group, &[offset]);
+                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            }
+        }
+
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("thermik main pass"),
@@ -626,6 +731,7 @@ impl Renderer {
 
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.frame_bind_group, &[]);
+            pass.set_bind_group(3, &self.shadow_bind_group, &[]);
             for (index, item) in order.iter().enumerate() {
                 let mesh = self
                     .meshes
@@ -684,6 +790,37 @@ fn buffer_layout(
                 min_binding_size: None,
             },
             count: None,
+        }],
+    })
+}
+
+fn shadow_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("thermik shadow"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }],
+    })
+}
+
+fn shadow_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("thermik shadow"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(view),
         }],
     })
 }
@@ -794,7 +931,7 @@ struct PointUniform {
     color_intensity: [f32; 4],
 }
 
-fn frame_uniforms(frame: &FrameData<'_>) -> FrameUniforms {
+fn frame_uniforms(frame: &FrameData<'_>, light_space: Option<&LightSpace>) -> FrameUniforms {
     let sun = frame.lights.sun.unwrap_or(DirectionalLightItem {
         direction: Vec3::NEG_Y,
         color: Vec3::ZERO,
@@ -814,15 +951,23 @@ fn frame_uniforms(frame: &FrameData<'_>) -> FrameUniforms {
         };
     }
 
+    let (light_view_projection, shadow_texel, shadow_normal_offset) = match light_space {
+        Some(space) => (
+            space.view_projection.to_cols_array_2d(),
+            space.texel_world,
+            space.texel_world * SHADOW_NORMAL_OFFSET_TEXELS,
+        ),
+        None => (Mat4::IDENTITY.to_cols_array_2d(), 0.0, 0.0),
+    };
+
     FrameUniforms {
         view_projection: frame.view_projection.to_cols_array_2d(),
-        // The shadow pass fills this in; until then the identity keeps the field harmless.
-        light_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
+        light_view_projection,
         camera_position: frame.camera_position.extend(1.0).to_array(),
         exposure: EXPOSURE,
         ambient_strength: AMBIENT_STRENGTH,
-        shadow_texel: 0.0,
-        shadow_normal_offset: 0.0,
+        shadow_texel,
+        shadow_normal_offset,
         ambient_sky: [AMBIENT_SKY[0], AMBIENT_SKY[1], AMBIENT_SKY[2], 0.0],
         ambient_ground: [AMBIENT_GROUND[0], AMBIENT_GROUND[1], AMBIENT_GROUND[2], 0.0],
         sun: SunUniform {
@@ -881,6 +1026,163 @@ struct GpuMesh {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
+    /// Object-space bounds, used to fit the shadow map to what is actually drawn.
+    bounds: Aabb,
+}
+
+/// An axis-aligned box in world space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Aabb {
+    min: Vec3,
+    max: Vec3,
+}
+
+impl Aabb {
+    /// An empty box that any union replaces.
+    const EMPTY: Self = Self {
+        min: Vec3::splat(f32::INFINITY),
+        max: Vec3::splat(f32::NEG_INFINITY),
+    };
+
+    fn from_vertices(vertices: &[Vertex]) -> Self {
+        let mut bounds = Self::EMPTY;
+        for vertex in vertices {
+            let position = Vec3::from_array(vertex.position);
+            bounds.min = bounds.min.min(position);
+            bounds.max = bounds.max.max(position);
+        }
+        bounds
+    }
+
+    fn is_empty(&self) -> bool {
+        self.min.x > self.max.x
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+        }
+    }
+
+    /// The box around the eight transformed corners, which stays correct under rotation.
+    fn transformed(self, matrix: Mat4) -> Self {
+        if self.is_empty() {
+            return self;
+        }
+        let mut bounds = Self::EMPTY;
+        for index in 0..8 {
+            let corner = Vec3::new(
+                if index & 1 == 0 {
+                    self.min.x
+                } else {
+                    self.max.x
+                },
+                if index & 2 == 0 {
+                    self.min.y
+                } else {
+                    self.max.y
+                },
+                if index & 4 == 0 {
+                    self.min.z
+                } else {
+                    self.max.z
+                },
+            );
+            let world = matrix.transform_point3(corner);
+            bounds.min = bounds.min.min(world);
+            bounds.max = bounds.max.max(world);
+        }
+        bounds
+    }
+}
+
+/// The orthographic light camera and the world size of one shadow texel.
+struct LightSpace {
+    view_projection: Mat4,
+    texel_world: f32,
+}
+
+/// Fits an orthographic camera to `bounds` as seen along `direction`.
+///
+/// The bounds come from the extracted objects, not from a constant: a fixed box either clips the
+/// shadow of a large scene or spends most of the map on empty space.
+fn fit_light_space(bounds: Aabb, direction: Vec3) -> LightSpace {
+    let center = (bounds.min + bounds.max) * 0.5;
+    let radius = ((bounds.max - bounds.min) * 0.5).length().max(0.001);
+    let direction = direction.try_normalize().unwrap_or(Vec3::NEG_Y);
+    // Up must not be parallel to the view direction, or look_at degenerates.
+    let up = if direction.y.abs() > 0.99 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+    let eye = center - direction * (radius * 2.0 + 0.01);
+    let view = glam::camera::rh::view::look_at_mat4(eye, center, up);
+
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for index in 0..8 {
+        let corner = Vec3::new(
+            if index & 1 == 0 {
+                bounds.min.x
+            } else {
+                bounds.max.x
+            },
+            if index & 2 == 0 {
+                bounds.min.y
+            } else {
+                bounds.max.y
+            },
+            if index & 4 == 0 {
+                bounds.min.z
+            } else {
+                bounds.max.z
+            },
+        );
+        let light_space = view.transform_point3(corner);
+        min = min.min(light_space);
+        max = max.max(light_space);
+    }
+
+    // A square extent keeps one shadow texel the same size in both axes, so the normal offset
+    // below is a single number.
+    let half = ((max.x - min.x).max(max.y - min.y) * 0.5 * SHADOW_BOUNDS_PADDING).max(0.001);
+    let center_x = (min.x + max.x) * 0.5;
+    let center_y = (min.y + max.y) * 0.5;
+    let near = (-max.z).max(0.01);
+    let far = (-min.z).max(near + 0.01);
+    let projection = glam::camera::rh::proj::directx::orthographic(
+        center_x - half,
+        center_x + half,
+        center_y - half,
+        center_y + half,
+        near,
+        far,
+    );
+
+    LightSpace {
+        view_projection: projection * view,
+        texel_world: 2.0 * half / SHADOW_MAP_SIZE as f32,
+    }
+}
+
+/// The world box around everything that will be drawn.
+fn scene_bounds(items: &[&DrawItem], meshes: &HashMap<MeshId, GpuMesh>) -> Aabb {
+    let mut bounds = Aabb::EMPTY;
+    for item in items {
+        if let Some(mesh) = meshes.get(&item.mesh) {
+            bounds = bounds.union(mesh.bounds.transformed(item.transform));
+        }
+    }
+    if bounds.is_empty() {
+        Aabb {
+            min: Vec3::splat(-1.0),
+            max: Vec3::splat(1.0),
+        }
+    } else {
+        bounds
+    }
 }
 
 struct GpuMaterial {
@@ -895,6 +1197,38 @@ struct DepthTarget {
     /// Kept alive by the view in practice, but owning it states the dependency plainly.
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
+}
+
+/// The directional shadow map: one depth texture, drawn into by the shadow pass and sampled by
+/// the main pass.
+struct ShadowMap {
+    /// Kept alive by the view in practice, but owning it states the dependency plainly.
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+impl ShadowMap {
+    fn new(device: &wgpu::Device) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("thermik shadow"),
+            size: wgpu::Extent3d {
+                width: SHADOW_MAP_SIZE,
+                height: SHADOW_MAP_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            _texture: texture,
+            view,
+        }
+    }
 }
 
 impl DepthTarget {
@@ -970,6 +1304,58 @@ mod tests {
     fn a_singular_model_matrix_leaves_a_finite_normal_matrix() {
         let matrix = normal_matrix(Mat4::from_scale(Vec3::new(1.0, 0.0, 1.0)));
         assert!(matrix.to_cols_array().iter().all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn the_light_camera_contains_the_whole_scene_box() {
+        let bounds = Aabb {
+            min: Vec3::new(-2.0, 0.0, -3.0),
+            max: Vec3::new(4.0, 5.0, 1.0),
+        };
+        let space = fit_light_space(bounds, Vec3::new(-0.4, -1.0, -0.3));
+
+        for index in 0..8 {
+            let corner = Vec3::new(
+                if index & 1 == 0 {
+                    bounds.min.x
+                } else {
+                    bounds.max.x
+                },
+                if index & 2 == 0 {
+                    bounds.min.y
+                } else {
+                    bounds.max.y
+                },
+                if index & 4 == 0 {
+                    bounds.min.z
+                } else {
+                    bounds.max.z
+                },
+            );
+            let clip = space.view_projection * corner.extend(1.0);
+            let ndc = clip.truncate() / clip.w;
+            assert!((-1.0..=1.0).contains(&ndc.x), "x out of range: {ndc:?}");
+            assert!((-1.0..=1.0).contains(&ndc.y), "y out of range: {ndc:?}");
+            assert!((0.0..=1.0).contains(&ndc.z), "z out of range: {ndc:?}");
+        }
+        assert!(space.texel_world > 0.0);
+    }
+
+    #[test]
+    fn a_degenerate_box_still_produces_a_finite_light_camera() {
+        let point = Vec3::new(1.0, 2.0, 3.0);
+        let space = fit_light_space(
+            Aabb {
+                min: point,
+                max: point,
+            },
+            Vec3::NEG_Y,
+        );
+        assert!(space
+            .view_projection
+            .to_cols_array()
+            .iter()
+            .all(|value| value.is_finite()));
     }
 
     #[test]
