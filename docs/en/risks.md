@@ -1,0 +1,46 @@
+# Risks and open questions
+
+**English** · [Русский](../ru/risks.md)
+
+## Risks
+
+| Risk | What it threatens | Mitigation |
+| --- | --- | --- |
+| Too broad a goal ("games and apps and everything, maximally") | Nothing gets finished | Hold the v1 boundaries in [vision](vision.md#scope-of-v1) |
+| Automatic tuning makes bad decisions | Worse image or frame rate, lost trust | Transparency, override, a single switch to turn it off |
+| MetalFX through `wgpu` turns out to be hard | Stage 8 slips | Fall back to FSR; research `wgpu-hal` early |
+| API changes in `wgpu` and other libraries | Constant rework | Pin versions, upgrade deliberately, keep the upgrade in its own pull request |
+| No uniqueness | The engine becomes a weak copy of existing ones | Prove the central feature with measurements on reference scenes |
+| Floating point and replay | Non-reproducibility between machines | Promise reproducibility on one machine only |
+| The scope is large for one person | Burnout, unfinished project | Small stages with a visible result; do not start the next before the current one is done |
+
+### Reading the risks
+
+The two that actually decide the outcome are the first and the last. A too-broad goal and a
+project that stalls are the same failure seen from different ends. The rest are technical and have
+known answers; these two are about discipline, and discipline is what the [roadmap](roadmap.md)
+and the stage exit criteria exist to enforce.
+
+## Open questions
+
+Each of these blocks something specific. An answer goes into this file and into the document it
+affects, in the same pull request.
+
+| # | Question | Blocks | Status |
+| --- | --- | --- | --- |
+| 1 | Project name | Repository name, crate names, docs | **Answered: Thermik** |
+| 2 | License: open or closed, commercial terms | Publishing the repository, using dependencies with copyleft terms | Open |
+| 3 | ECS: own implementation or an existing crate | Stage 3 | Open |
+| 4 | Math library: `glam` or `nalgebra` | Stage 2 | Open |
+| 5 | First scripting language: Lua or Python | Stage 11 | Open |
+| 6 | Reference engine for comparison (for example Bevy) | [Metrics](metrics.md) targets | Open |
+| 7 | Threshold values for metrics | Exit criteria of stages 7 and 8 | Open, after the first measurements |
+| 8 | Experience level in Rust and graphics | How detailed stages 1–3 are documented | Open |
+
+### How to close an open question
+
+1. Write the answer as a sentence, not as a preference.
+2. State what it costs: what becomes harder, what is given up.
+3. Update the document that depended on it.
+4. Change the status here to **Answered** with the answer, and leave the row — the record of what
+   was decided and when is more useful than a clean table.
