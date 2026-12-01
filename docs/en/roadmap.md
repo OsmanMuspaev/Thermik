@@ -71,13 +71,13 @@ disagree about `wgpu`. That is why the spike comes first and the code second.
 **Goal:** a window on macOS with a spinning cube, a controllable camera and a working depth
 buffer. Nothing abstract, nothing reusable yet.
 
-- [ ] Window and surface through `winit`, clean shutdown
-- [ ] `wgpu` device, queue, swapchain, resize handling
-- [ ] Coloured triangle, then vertex and index buffers
-- [ ] Depth texture
-- [ ] Uniform buffer with model, view and projection matrices
-- [ ] Orbit or fly camera on keyboard and mouse
-- [ ] Example `cube`
+- [x] Window and surface through `winit`, clean shutdown
+- [x] `wgpu` device, queue, swapchain, resize handling
+- [x] Coloured triangle, then vertex and index buffers
+- [x] Depth texture
+- [x] Uniform buffer with model, view and projection matrices
+- [x] Orbit or fly camera on keyboard and mouse
+- [x] Example `cube`
 
 **Exit criteria:** `cargo run --example cube` opens a window, the cube rotates, the camera
 responds, resizing does not crash, and validation prints nothing with validation enabled.

@@ -7,9 +7,10 @@ point to the documentation.
 
 ## Status
 
-Pre-alpha, design stage. There is no engine code yet; the documents below describe the intended
-design and the conventions the code will be written under. Anything marked **verify** is an
-assumption that must be confirmed by documentation or an experiment before code depends on it.
+Pre-alpha. The engine has its first frame — a window with a rotating cube, an orbit camera and a
+depth buffer — and nothing else. The documents below describe the intended design and the
+conventions the code is written under. Anything marked **verify** is an assumption that must be
+confirmed by documentation or an experiment before code depends on it.
 
 ## Reading order
 

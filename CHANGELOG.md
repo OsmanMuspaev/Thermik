@@ -8,7 +8,7 @@ A release is cut by merging `dev` into `main` with a merge commit and tagging it
 [workflow](docs/en/workflow.md#releases). Entries are written by hand from the `feat` and `fix`
 commits since the previous tag, in terms of what a user can see — not in terms of tasks done.
 
-**Current milestone:** M1 — First frame. See [roadmap](docs/en/roadmap.md).
+**Current milestone:** M2 — Engine structure. See [roadmap](docs/en/roadmap.md).
 
 ## [Unreleased]
 
@@ -26,6 +26,12 @@ commits since the previous tag, in terms of what a user can see — not in terms
   tooling.
 - A probe that reports what a machine's GPU offers and whether its timestamp queries can be
   written, kept with the renderer so any machine can answer for itself.
+- The first frame. `cargo run --example cube` opens a 1280×720 window in which a cube turns on a
+  dark background, each side its own colour, nearer sides hiding the ones behind them. Dragging
+  with the left button orbits the camera, the wheel moves it closer or further, the arrow keys turn
+  it without the mouse, and `Escape` or the close button ends the run without a panic. Setting
+  `THERMIK_FRAMES` closes the window after that many frames, so the milestone can be checked
+  without a person watching it.
 
 ### Changed
 
@@ -33,5 +39,9 @@ commits since the previous tag, in terms of what a user can see — not in terms
   known problem rather than an open one: timestamp queries are advertised and rejected on write.
   MetalFX is reachable through `wgpu-hal`, at a price written down next to it. Both are in
   [rendering](docs/en/rendering.md).
+- The repository is no longer documentation only: there is code to run, and the README says how.
 
 M0 — Groundwork is closed.
+
+M1 — First frame is closed.
+

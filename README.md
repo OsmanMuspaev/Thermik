@@ -5,8 +5,9 @@
 A 2D/3D game engine written in Rust. macOS first, other platforms later. A small API with
 sensible defaults, and every claim about performance backed by a measurement.
 
-> **Status: pre-alpha, design stage.** There is no engine code yet. The repository currently
-> holds the design documentation and the working conventions. See the [roadmap](docs/en/roadmap.md).
+> **Status: pre-alpha.** The engine has its first frame: a window with a rotating cube, an orbit
+> camera and a depth buffer, and nothing more. The rest of the repository is still design
+> documentation. See the [roadmap](docs/en/roadmap.md).
 
 ## What it aims to be
 
@@ -48,8 +49,22 @@ top, and the two trees mirror each other file by file.
 
 ## Building
 
-Not available yet. The first buildable milestone is stage 1 of the [roadmap](docs/en/roadmap.md):
-a window with a coloured triangle.
+The first milestone is a prototype, not an engine API yet, so the way to run it is an example:
+
+```bash
+cargo run --example cube
+```
+
+A 1280×720 window titled `Thermik` opens with a cube turning on a dark background. Drag with the
+left mouse button to orbit the camera, scroll to move it closer or further, use the arrow keys to
+turn it without the mouse, and press `Escape` to close the window.
+
+Set `THERMIK_FRAMES` to close the window by itself after that many frames, which is how the
+milestone is checked without a person watching it:
+
+```bash
+THERMIK_FRAMES=120 cargo run --example cube
+```
 
 ## Contributing
 

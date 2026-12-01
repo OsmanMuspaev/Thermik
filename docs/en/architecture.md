@@ -33,6 +33,11 @@ Dependencies point **downwards only**. The rule that matters most in practice:
 - Only `thermik-render` and `thermik-platform` know that `wgpu` exists.
 - Only `thermik` (the facade) depends on everything, and it is the only crate a user names.
 
+While the M1 prototype is the only code there is, `thermik-render` also depends on
+`thermik-platform`: a surface has to be created from a window handle, and the prototype has no
+other way to reach one. The dependency disappears with the prototype, when the renderer reads an
+extracted scene instead of the window.
+
 A violation of this rule is a review blocker, not a style preference. It is what keeps the
 engine portable to the platforms that are out of scope for v1.
 
