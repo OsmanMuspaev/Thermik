@@ -1,0 +1,16 @@
+[package]
+name = "thermik"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thermik-core = { path = "../thermik-core" }
+thermik-render = { path = "../thermik-render" }
+thermik-assets = { path = "../thermik-assets" }
+thermik-auto = { path = "../thermik-auto" }
+thermik-diag = { path = "../thermik-diag" }
+thermik-platform = { path = "../thermik-platform" }
+thermik-physics = { path = "../thermik-physics" }
+thermik-audio = { path = "../thermik-audio" }
+thermik-script = { path = "../thermik-script" }
