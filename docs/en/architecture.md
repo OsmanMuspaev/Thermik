@@ -135,6 +135,7 @@ versions: a bump updates it in the same pull request.
 | `rapier3d` | 0.36.1 | brings `parry3d` 0.31.1 and its glam |
 | `gltf` | 1.4.1 | |
 | `glam` | 0.33.12 | Not the newest, see below |
+| `bytemuck` | 1.25.2 | Derives `Pod` for vertex and uniform data, which `wgpu` requires to upload them |
 
 Two things explain why these numbers are not simply "the latest":
 
