@@ -59,5 +59,10 @@ merges.
 
 ## License
 
-Not chosen yet. See [open questions](docs/en/risks.md#open-questions). Until a license file
-exists, the code is not licensed for reuse.
+[PolyForm Small Business 1.0.0](LICENSE). Free to use, including in commercial games, as long as
+your company has fewer than 100 people and less than 1,000,000 USD revenue in the prior tax year.
+Above that threshold a commercial license is required. No royalties and no revenue reporting at
+any level.
+
+This is not an OSI open source license: the code is source-available. The plain-language version
+is in [Licensing](docs/en/licensing.md).

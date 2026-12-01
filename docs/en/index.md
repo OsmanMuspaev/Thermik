@@ -26,6 +26,8 @@ Read these before touching the repository:
 
 - [Workflow](workflow.md) — branches, commits, pull requests, releases, CI.
 - [Code style](style.md) — formatting, naming, comments.
+- [Licensing](licensing.md) — what you may do with the code, and when a commercial license is
+  required.
 
 ## All documents
 
@@ -40,6 +42,7 @@ Read these before touching the repository:
 | [Metrics](metrics.md) | What is measured, how, and against what |
 | [Workflow](workflow.md) | Branch model, commit format, review and release flow, CI checks |
 | [Code style](style.md) | Rust formatting, naming, comment and error-message rules |
+| [Licensing](licensing.md) | Free and commercial use, the threshold, obligations |
 | [Risks and open questions](risks.md) | Known risks with mitigations, and decisions still open |
 
 ## Conventions for this documentation
