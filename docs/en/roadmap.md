@@ -115,13 +115,19 @@ implementation, it is not a trait yet.
 
 **Goal:** a scene with several objects and several lights looks correct, not merely lit.
 
-- [ ] PBR metallic-roughness material, read from glTF
-- [ ] Directional light with configurable direction and colour
-- [ ] Public `light::sun()`, wired to the directional light and its prelude entry
-- [ ] Point lights with distance attenuation
-- [ ] Shadow map for the directional light, one cascade
-- [ ] Tone mapping and gamma-correct output
-- [ ] Reference scene `many_lights` in `examples/`
+- [x] PBR metallic-roughness material, read from glTF
+- [x] Directional light with configurable direction and colour
+- [x] Public `light::sun()`, wired to the directional light and its prelude entry
+- [x] Point lights with distance attenuation, and the public `light::point()`
+- [x] Shadow map for the directional light, one cascade
+- [x] Tone mapping and gamma-correct output
+- [x] Reference scene `many_lights` in `examples/`
+- [x] Frame time of the reference scene measured and recorded in [metrics](metrics.md)
+
+`light::point()` was added to the list while the milestone was open: the reference scene needs
+point lights, and a public call that does nothing on screen would be worse than no call. Normal
+maps, occlusion, emissive, image-based lighting and transparency are deliberately not part of M3;
+each is separate work and arrives with the milestone that needs it.
 
 **Exit criteria:** the reference scene looks correct next to a reference render; no banding;
 shadows do not shimmer while the camera is still.
