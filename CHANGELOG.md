@@ -12,6 +12,18 @@ commits since the previous tag, in terms of what a user can see — not in terms
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.1.1] - 2026-12-02
+
+### Fixed
+
+- The arrow keys turn the camera at a steady speed while they are held. They used to move it by
+  one step per key event, which meant waiting out the system's repeat delay and then moving in
+  stutters, because the repeat rate is not the frame rate.
+
+## [0.1.0] - 2026-12-01
+
 ### Added
 
 - Documentation in English and Russian: vision and scope, architecture, public API, features,
@@ -44,4 +56,3 @@ commits since the previous tag, in terms of what a user can see — not in terms
 M0 — Groundwork is closed.
 
 M1 — First frame is closed.
-
