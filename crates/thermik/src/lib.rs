@@ -18,6 +18,7 @@
 
 mod app;
 mod error;
+pub mod light;
 mod scene;
 
 pub use app::App;
@@ -29,6 +30,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Everything a typical application needs, in one `use`.
 pub mod prelude {
+    pub use crate::light;
     pub use crate::scene::{camera, model};
     pub use crate::{App, Error, Result};
 }
