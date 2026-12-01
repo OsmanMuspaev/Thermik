@@ -68,6 +68,14 @@ pub enum Event {
         /// Distance in wheel notches.
         delta: f32,
     },
+    /// The window gained or lost the keyboard focus.
+    ///
+    /// A key held while the focus leaves never reports its release, so anything tracking held
+    /// keys has to forget them here.
+    Focused {
+        /// Whether the window has focus now.
+        focused: bool,
+    },
     /// A key changed state. The code names the physical key, so the keyboard layout does not
     /// matter.
     Key {

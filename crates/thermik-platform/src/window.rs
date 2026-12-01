@@ -203,6 +203,7 @@ where
                 height: size.height,
             },
             WindowEvent::RedrawRequested => Event::Redraw,
+            WindowEvent::Focused(focused) => Event::Focused { focused },
             WindowEvent::MouseInput { state, button, .. } => Event::MouseButton {
                 button: MouseButton::from(button),
                 pressed: state == ElementState::Pressed,

@@ -41,6 +41,12 @@ commits since the previous tag, in terms of what a user can see — not in terms
   [rendering](docs/en/rendering.md).
 - The repository is no longer documentation only: there is code to run, and the README says how.
 
+### Fixed
+
+- The arrow keys turn the camera at a steady speed while they are held. They used to move it by
+  one step per key event, which meant waiting out the system's repeat delay and then moving in
+  stutters, because the repeat rate is not the frame rate.
+
 M0 — Groundwork is closed.
 
 M1 — First frame is closed.
