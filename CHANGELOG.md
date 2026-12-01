@@ -8,11 +8,37 @@ A release is cut by merging `dev` into `main` with a merge commit and tagging it
 [workflow](docs/en/workflow.md#releases). Entries are written by hand from the `feat` and `fix`
 commits since the previous tag, in terms of what a user can see — not in terms of tasks done.
 
-**Current milestone:** M2 — Engine structure. See [roadmap](docs/en/roadmap.md).
+**Current milestone:** M3 — Light and materials. See [roadmap](docs/en/roadmap.md).
 
 ## [Unreleased]
 
 Nothing yet.
+
+## [0.2.0] - 2026-12-02
+
+### Added
+
+- A model from a glTF file reaches the screen through the public API in ten lines: `App`, `Scene`,
+  `model()`, `camera()` and a prelude. `cargo run --example load_model` opens a window with the
+  test model turning, and the camera orbits with the mouse, the wheel or the arrow keys. The line
+  count is measured in [metrics](docs/en/metrics.md).
+- A scene with transforms, parent-child hierarchy, draw layers and a camera as an entity, built on
+  a small ECS of the engine's own. Two applications in one process share no state.
+- An asset store with a cache: a model requested twice is read from disk once. A missing file
+  stops the run before the window opens and names the full path that was searched.
+- glTF import of meshes, indices, normals, texture coordinates, materials and textures, including
+  node hierarchy and several primitives in one model.
+- A renderer that draws an extracted frame: per-object transforms, base colour, textures, depth
+  and draw layers. It no longer depends on the windowing crate.
+
+### Changed
+
+- The M1 prototype is gone. `cargo run --example cube` remains as the low-level check of the
+  platform and the renderer.
+- `light::sun()` moved to M3: M2 has no lighting, and a call that changes nothing on screen would
+  be worse than no call.
+
+M2 — Engine structure is closed.
 
 ## [0.1.1] - 2026-12-02
 

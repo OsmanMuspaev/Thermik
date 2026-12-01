@@ -1,0 +1,382 @@
+//! The application: window, scene, assets and the frame loop.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use thermik_assets::Assets;
+use thermik_core::{DrawLayer, GlobalTransform, MeshInstance, Scene, Time};
+use thermik_platform::{Control, Event, KeyCode, MouseButton, RunError, Window, WindowOptions};
+use thermik_render::{DrawItem, FrameData, Renderer};
+
+use crate::error::Error;
+use crate::scene::{attach_model, SceneBuilder};
+use crate::Result;
+
+/// Radians of camera turn per pixel of mouse movement.
+const ORBIT_PER_PIXEL: f32 = 0.01;
+
+/// Radians per second the camera turns while an arrow key is held.
+const TURN_SPEED: f32 = 1.8;
+
+/// Builds and runs an application.
+///
+/// Every setting is a chained call; [`App::run`] takes the whole thing and returns a
+/// [`Result`] instead of panicking.
+pub struct App {
+    options: WindowOptions,
+    builder: SceneBuilder,
+    frame_limit: Option<u64>,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl App {
+    /// An application with a 1280 by 720 window and an empty scene.
+    pub fn new() -> Self {
+        let frame_limit = std::env::var("THERMIK_FRAMES")
+            .ok()
+            .and_then(|value| value.parse().ok());
+        Self {
+            options: WindowOptions::default(),
+            builder: SceneBuilder::new(),
+            frame_limit,
+        }
+    }
+
+    /// Sets the window title and its size in logical pixels.
+    pub fn window(mut self, title: &str, width: u32, height: u32) -> Self {
+        self.options = WindowOptions {
+            title: title.to_string(),
+            width,
+            height,
+        };
+        self
+    }
+
+    /// Describes the scene: models, a camera and what they do.
+    pub fn scene(mut self, setup: impl FnOnce(&mut SceneBuilder)) -> Self {
+        setup(&mut self.builder);
+        self
+    }
+
+    /// Loads the scene and runs until the window closes.
+    ///
+    /// The first frame waits for the assets to load; a missing file is reported here, naming the
+    /// path that was searched, rather than as a black window.
+    pub fn run(self) -> Result<()> {
+        let Self {
+            options,
+            builder,
+            frame_limit,
+        } = self;
+        let (scene, assets) = prepare(builder)?;
+
+        let create = move |window: Arc<Window>| {
+            let (width, height) = window.size();
+            let renderer = pollster::block_on(Renderer::new(window, width, height))?;
+            Ok::<_, Error>(Running::new(renderer, scene, &assets, frame_limit))
+        };
+
+        match thermik_platform::run(options, create, handle) {
+            Ok(()) => Ok(()),
+            Err(RunError::App(error)) => Err(error),
+            Err(error) => Err(Error::Platform(error.to_string())),
+        }
+    }
+}
+
+/// Loads every model and checks that the scene can be shown, before a window exists.
+fn prepare(mut builder: SceneBuilder) -> Result<(Scene, Assets)> {
+    let mut assets = Assets::new(asset_root());
+    for (root, spec) in std::mem::take(&mut builder.models) {
+        let model = assets.load_model(&spec.path)?;
+        attach_model(&mut builder.scene, root, &model, spec.layer);
+    }
+    builder.scene.camera()?;
+    Ok((builder.scene, assets))
+}
+
+/// Where relative model paths are resolved from.
+///
+/// The engine's own examples live next to this crate, so anchoring the path to its manifest
+/// directory lets `cargo run --example load_model` work from any working directory.
+fn asset_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join("assets")
+}
+
+/// Everything that lives for as long as the window does.
+struct Running {
+    renderer: Renderer,
+    scene: Scene,
+    time: Time,
+    cursor: Option<(f64, f64)>,
+    dragging: bool,
+    keys: Keys,
+    last_frame: Instant,
+    frames: u64,
+    frame_limit: Option<u64>,
+    items: Vec<DrawItem>,
+}
+
+impl Running {
+    fn new(
+        mut renderer: Renderer,
+        scene: Scene,
+        assets: &Assets,
+        frame_limit: Option<u64>,
+    ) -> Self {
+        for (id, mesh) in assets.meshes() {
+            renderer.upload_mesh(id, mesh);
+        }
+        for (id, material) in assets.materials() {
+            let texture = material.texture.and_then(|id| assets.texture(id));
+            renderer.upload_material(id, material, texture);
+        }
+
+        Self {
+            renderer,
+            scene,
+            time: Time::default(),
+            cursor: None,
+            dragging: false,
+            keys: Keys::default(),
+            last_frame: Instant::now(),
+            frames: 0,
+            frame_limit,
+            items: Vec::new(),
+        }
+    }
+
+    fn redraw(&mut self) -> Control {
+        let now = Instant::now();
+        let step = now
+            .duration_since(self.last_frame)
+            .as_secs_f32()
+            .min(Time::MAX_STEP);
+        self.last_frame = now;
+        self.time.tick(step);
+
+        let (yaw, pitch) = self.keys.turn();
+        if yaw != 0.0 || pitch != 0.0 {
+            if let Some(camera) = self.scene.camera_mut() {
+                camera.orbit(yaw * TURN_SPEED * step, pitch * TURN_SPEED * step);
+            }
+        }
+
+        self.scene.update(&self.time);
+
+        let aspect = self.renderer.aspect();
+        let view_projection = match self.scene.camera() {
+            Ok(camera) => camera.view_projection(aspect),
+            Err(error) => {
+                eprintln!("{error}");
+                return Control::Exit;
+            }
+        };
+
+        extract_into(&self.scene, &mut self.items);
+        let frame = FrameData {
+            view_projection,
+            items: &self.items,
+        };
+        if let Err(error) = self.renderer.render(&frame) {
+            eprintln!("{error}");
+            return Control::Exit;
+        }
+
+        self.frames += 1;
+        if self.frame_limit.is_some_and(|limit| self.frames >= limit) {
+            return Control::Exit;
+        }
+        Control::Continue
+    }
+}
+
+/// Reads the drawable parts of the scene into renderer data.
+///
+/// This is the extract step of the frame: the renderer never sees the scene or the ECS.
+fn extract_into(scene: &Scene, items: &mut Vec<DrawItem>) {
+    items.clear();
+    for entity in scene.entities() {
+        let Some(instance) = scene.get::<MeshInstance>(entity) else {
+            continue;
+        };
+        let Some(global) = scene.get::<GlobalTransform>(entity) else {
+            continue;
+        };
+        let layer = scene
+            .get::<DrawLayer>(entity)
+            .copied()
+            .unwrap_or(DrawLayer::DEFAULT)
+            .0;
+        items.push(DrawItem {
+            mesh: instance.mesh,
+            material: instance.material,
+            transform: global.0,
+            layer,
+        });
+    }
+}
+
+fn handle(app: &mut Running, event: Event) -> Control {
+    match event {
+        Event::Resized { width, height } => app.renderer.resize(width, height),
+        Event::Redraw => return app.redraw(),
+        Event::MouseButton {
+            button: MouseButton::Left,
+            pressed,
+        } => app.dragging = pressed,
+        Event::CursorMoved { x, y } => {
+            // The delta is measured from the previous position, so the camera does not jump when
+            // the drag starts: the position is recorded whether the button is down or not.
+            if app.dragging {
+                if let Some((previous_x, previous_y)) = app.cursor {
+                    let delta_x = (x - previous_x) as f32 * ORBIT_PER_PIXEL;
+                    let delta_y = (y - previous_y) as f32 * ORBIT_PER_PIXEL;
+                    if let Some(camera) = app.scene.camera_mut() {
+                        camera.orbit(-delta_x, delta_y);
+                    }
+                }
+            }
+            app.cursor = Some((x, y));
+        }
+        Event::MouseWheel { delta } => {
+            if let Some(camera) = app.scene.camera_mut() {
+                camera.zoom((-delta * 0.1).exp());
+            }
+        }
+        Event::Key { code, pressed } => app.keys.set(code, pressed),
+        // A key released while another window has the focus never arrives, so the camera would
+        // keep turning until the key is pressed again.
+        Event::Focused { focused: false } => app.keys.clear(),
+        _ => {}
+    }
+    Control::Continue
+}
+
+/// Which arrow keys are down.
+///
+/// The camera turns from the state of these rather than from key events: the system repeats a
+/// held key at its own rate after a delay, which reads as a stutter, while a per-frame step of
+/// `speed * delta` is as smooth as the frame rate.
+#[derive(Default)]
+struct Keys {
+    left: bool,
+    right: bool,
+    up: bool,
+    down: bool,
+}
+
+impl Keys {
+    fn set(&mut self, code: KeyCode, pressed: bool) {
+        let slot = match code {
+            KeyCode::ArrowLeft => &mut self.left,
+            KeyCode::ArrowRight => &mut self.right,
+            KeyCode::ArrowUp => &mut self.up,
+            KeyCode::ArrowDown => &mut self.down,
+            _ => return,
+        };
+        *slot = pressed;
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Yaw and pitch as -1, 0 or 1, so opposite keys cancel each other.
+    fn turn(&self) -> (f32, f32) {
+        let yaw = (self.right as i32 - self.left as i32) as f32;
+        let pitch = (self.up as i32 - self.down as i32) as f32;
+        (yaw, pitch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thermik_core::{Camera, MaterialId, MeshId, Transform};
+
+    #[test]
+    fn extraction_reads_world_transforms_and_layers() {
+        let mut scene = Scene::new();
+        scene.add_camera(Camera::new());
+        let entity = scene.spawn_with_transform(Transform::at(1.0, 2.0, 3.0));
+        scene.insert(
+            entity,
+            MeshInstance {
+                mesh: MeshId(2),
+                material: MaterialId(3),
+            },
+        );
+        scene.insert(entity, DrawLayer(5));
+        scene.update_globals();
+
+        let mut items = Vec::new();
+        extract_into(&scene, &mut items);
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].mesh, MeshId(2));
+        assert_eq!(items[0].material, MaterialId(3));
+        assert_eq!(items[0].layer, 5);
+        let translation = items[0].transform.w_axis;
+        assert!((translation.x - 1.0).abs() < 1e-5);
+        assert!((translation.y - 2.0).abs() < 1e-5);
+        assert!((translation.z - 3.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_model_spec_creates_a_root_that_spins() {
+        let app = App::new().scene(|scene| {
+            scene.add(crate::model("cube.glb").spin(0.6));
+        });
+
+        assert_eq!(app.builder.models.len(), 1);
+        let (root, _) = &app.builder.models[0];
+        assert!(app.builder.scene.get::<thermik_core::Spin>(*root).is_some());
+    }
+
+    #[test]
+    fn a_camera_spec_becomes_the_scene_camera() {
+        let app = App::new().scene(|scene| {
+            scene.add(crate::camera().at(0.0, 2.0, 5.0));
+        });
+
+        assert!(app.builder.scene.camera().is_ok());
+    }
+
+    #[test]
+    fn the_example_scene_loads_the_model_into_two_drawables() {
+        let app = App::new().scene(|scene| {
+            scene.add(crate::model("cube.glb"));
+            scene.add(crate::camera().at(0.0, 2.0, 5.0));
+        });
+        let (scene, _assets) = prepare(app.builder).expect("the test model loads");
+
+        let drawables = scene
+            .entities()
+            .filter(|entity| scene.get::<MeshInstance>(*entity).is_some())
+            .count();
+        assert_eq!(drawables, 2);
+    }
+
+    #[test]
+    fn a_missing_model_is_reported_before_the_window_opens() {
+        let app = App::new().scene(|scene| {
+            scene.add(crate::model("absent.glb"));
+        });
+        let Err(error) = prepare(app.builder) else {
+            panic!("the file does not exist, so prepare must fail");
+        };
+        let message = error.to_string();
+
+        assert!(message.contains("absent.glb"));
+        assert!(message.contains("examples/assets/absent.glb"));
+    }
+}

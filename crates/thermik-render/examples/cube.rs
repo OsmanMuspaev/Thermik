@@ -1,18 +1,22 @@
-//! A window with a spinning cube and an orbit camera.
+//! A window with a spinning cube drawn through the renderer directly.
 //!
-//! Run with `cargo run --example cube`. Drag with the left button to turn the camera, use the
-//! wheel to move closer or further, and the arrow keys to turn it without the mouse. `Escape`
-//! closes the window.
+//! This is the low-level regression check for `thermik-platform` and `thermik-render`: it uses
+//! the camera component and the renderer, but not the public application API. Run it with
+//! `cargo run --example cube`. Drag with the left button to turn the camera, use the wheel to
+//! move closer or further, and the arrow keys to turn it without the mouse. `Escape` closes the
+//! window.
 //!
 //! Set `THERMIK_FRAMES` to a number to close the window after that many frames, which makes the
 //! example checkable without a person watching it.
 
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
 use glam::Mat4;
-use thermik_platform::{Control, Event, KeyCode, MouseButton, WindowOptions};
-use thermik_render::{OrbitCamera, Renderer};
+use thermik_core::{Camera, MaterialData, MaterialId, MeshData, MeshId, Vertex};
+use thermik_platform::{Control, Event, KeyCode, MouseButton, Window, WindowOptions};
+use thermik_render::{DrawItem, FrameData, Renderer};
 
 /// Radians of camera turn per pixel of mouse movement.
 const ORBIT_PER_PIXEL: f32 = 0.01;
@@ -25,7 +29,9 @@ const MAX_STEP: f32 = 0.1;
 
 struct App {
     renderer: Renderer,
-    camera: OrbitCamera,
+    camera: Camera,
+    mesh: MeshId,
+    material: MaterialId,
     started: Instant,
     last_frame: Instant,
     cursor: Option<(f64, f64)>,
@@ -77,10 +83,27 @@ fn main() -> ExitCode {
         .ok()
         .and_then(|value| value.parse().ok());
 
-    let create = |window| {
-        pollster::block_on(Renderer::new(window)).map(|renderer| App {
+    let create = move |window: Arc<Window>| {
+        let (width, height) = window.size();
+        let mut renderer = pollster::block_on(Renderer::new(window, width, height))?;
+
+        let mesh = MeshId(0);
+        renderer.upload_mesh(mesh, &cube());
+        let material = MaterialId(0);
+        renderer.upload_material(
+            material,
+            &MaterialData {
+                base_color: [0.82, 0.52, 0.28, 1.0],
+                ..MaterialData::default()
+            },
+            None,
+        );
+
+        Ok::<_, thermik_render::RendererError>(App {
             renderer,
-            camera: OrbitCamera::new(3.0),
+            camera: Camera::new().at(0.0, 2.0, 5.0),
+            mesh,
+            material,
             started: Instant::now(),
             last_frame: Instant::now(),
             cursor: None,
@@ -118,9 +141,18 @@ fn handle(app: &mut App, event: Event) -> Control {
             }
 
             let elapsed = now.duration_since(app.started).as_secs_f32();
-            let model = Mat4::from_rotation_y(elapsed * 0.7) * Mat4::from_rotation_x(elapsed * 0.3);
-
-            if let Err(error) = app.renderer.render(&app.camera, model) {
+            let item = DrawItem {
+                mesh: app.mesh,
+                material: app.material,
+                transform: Mat4::from_rotation_y(elapsed * 0.7)
+                    * Mat4::from_rotation_x(elapsed * 0.3),
+                layer: 0,
+            };
+            let frame = FrameData {
+                view_projection: app.camera.view_projection(app.renderer.aspect()),
+                items: std::slice::from_ref(&item),
+            };
+            if let Err(error) = app.renderer.render(&frame) {
                 eprintln!("{error}");
                 return Control::Exit;
             }
@@ -155,4 +187,88 @@ fn handle(app: &mut App, event: Event) -> Control {
     }
 
     Control::Continue
+}
+
+/// A cube of edge one, centred on the origin, with flat normals per face.
+fn cube() -> MeshData {
+    /// Half the edge, so a cube of edge one is centred on the origin.
+    const HALF: f32 = 0.5;
+
+    /// Four corners in order and the outward normal of the face they form.
+    struct Face {
+        corners: [[f32; 3]; 4],
+        normal: [f32; 3],
+    }
+
+    const FACES: [Face; 6] = [
+        Face {
+            corners: [
+                [HALF, -HALF, HALF],
+                [HALF, -HALF, -HALF],
+                [HALF, HALF, -HALF],
+                [HALF, HALF, HALF],
+            ],
+            normal: [1.0, 0.0, 0.0],
+        },
+        Face {
+            corners: [
+                [-HALF, -HALF, -HALF],
+                [-HALF, -HALF, HALF],
+                [-HALF, HALF, HALF],
+                [-HALF, HALF, -HALF],
+            ],
+            normal: [-1.0, 0.0, 0.0],
+        },
+        Face {
+            corners: [
+                [-HALF, HALF, HALF],
+                [HALF, HALF, HALF],
+                [HALF, HALF, -HALF],
+                [-HALF, HALF, -HALF],
+            ],
+            normal: [0.0, 1.0, 0.0],
+        },
+        Face {
+            corners: [
+                [-HALF, -HALF, -HALF],
+                [HALF, -HALF, -HALF],
+                [HALF, -HALF, HALF],
+                [-HALF, -HALF, HALF],
+            ],
+            normal: [0.0, -1.0, 0.0],
+        },
+        Face {
+            corners: [
+                [-HALF, -HALF, HALF],
+                [HALF, -HALF, HALF],
+                [HALF, HALF, HALF],
+                [-HALF, HALF, HALF],
+            ],
+            normal: [0.0, 0.0, 1.0],
+        },
+        Face {
+            corners: [
+                [HALF, -HALF, -HALF],
+                [-HALF, -HALF, -HALF],
+                [-HALF, HALF, -HALF],
+                [HALF, HALF, -HALF],
+            ],
+            normal: [0.0, 0.0, -1.0],
+        },
+    ];
+
+    let mut vertices = Vec::with_capacity(FACES.len() * 4);
+    let mut indices = Vec::with_capacity(FACES.len() * 6);
+    for face in &FACES {
+        let base = vertices.len() as u32;
+        for corner in face.corners {
+            vertices.push(Vertex {
+                position: corner,
+                normal: face.normal,
+                uv: [0.0, 0.0],
+            });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    MeshData { vertices, indices }
 }

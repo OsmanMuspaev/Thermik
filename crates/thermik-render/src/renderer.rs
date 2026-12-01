@@ -1,17 +1,22 @@
-//! Device, surface and the frame that fills it.
+//! Device, surface, pipelines and the frame that fills them.
+//!
+//! The renderer knows nothing about the scene: it receives a [`FrameData`] that the caller
+//! extracted from the scene, and draws it. That boundary is what keeps `thermik-core` free of
+//! `wgpu` and lets the renderer be replaced without touching the scene.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
+use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
-use thermik_platform::Window;
+use thermik_core::{MaterialData, MaterialId, MeshData, MeshId, TextureData, Vertex};
+use wgpu::rwh::{HasDisplayHandle, HasWindowHandle};
 use wgpu::util::DeviceExt;
 
-use crate::camera::OrbitCamera;
-use crate::mesh::{self, Vertex};
-use crate::uniforms::Uniforms;
+use crate::texture::{self, GpuTexture};
 
-/// The shader every draw call in this milestone uses.
+/// The shader every draw call uses.
 const SHADER: &str = include_str!("shader.wgsl");
 
 /// Depth format with enough precision that a cube of edge one shows no fighting.
@@ -24,6 +29,34 @@ const CLEAR_COLOR: wgpu::Color = wgpu::Color {
     b: 0.05,
     a: 1.0,
 };
+
+/// How `wgpu` reads a [`Vertex`] buffer.
+const VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
+};
+
+/// One thing to draw this frame, extracted from the scene.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawItem {
+    /// Geometry to draw.
+    pub mesh: MeshId,
+    /// Material to draw it with.
+    pub material: MaterialId,
+    /// World transform of the object.
+    pub transform: Mat4,
+    /// Draw layer; higher layers are drawn later and cover lower ones.
+    pub layer: i16,
+}
+
+/// Everything one frame needs from the scene.
+pub struct FrameData<'a> {
+    /// Projection times view, from the active camera.
+    pub view_projection: Mat4,
+    /// Objects to draw, in any order; the renderer sorts them by layer.
+    pub items: &'a [DrawItem],
+}
 
 /// Why the renderer could not be created.
 #[derive(Debug)]
@@ -76,6 +109,10 @@ pub enum RenderError {
     Surface(wgpu::CreateSurfaceError),
     /// The surface rejected the frame and reported a validation error.
     Validation,
+    /// A draw item names a mesh that was never uploaded.
+    MissingMesh(MeshId),
+    /// A draw item names a material that was never uploaded.
+    MissingMaterial(MaterialId),
 }
 
 impl fmt::Display for RenderError {
@@ -92,35 +129,63 @@ impl fmt::Display for RenderError {
                  What to do: read the validation message printed above it; it names the resource \
                  at fault."
             ),
+            Self::MissingMesh(mesh) => write!(
+                formatter,
+                "the scene asks to draw mesh {} but it was never uploaded.\n\
+                 What to do: load the model through the application so its meshes reach the \
+                 renderer before the first frame.",
+                mesh.0
+            ),
+            Self::MissingMaterial(material) => write!(
+                formatter,
+                "the scene asks for material {} but it was never uploaded.\n\
+                 What to do: load the model through the application so its materials reach the \
+                 renderer before the first frame.",
+                material.0
+            ),
         }
     }
 }
 
 impl std::error::Error for RenderError {}
 
+/// Recreates the surface after the platform has dropped it.
+type SurfaceFactory =
+    Box<dyn Fn(&wgpu::Instance) -> Result<wgpu::Surface<'static>, wgpu::CreateSurfaceError>>;
+
 /// Owns the graphics device and the surface, and draws one frame at a time.
 pub struct Renderer {
     instance: wgpu::Instance,
-    window: Arc<Window>,
     surface: wgpu::Surface<'static>,
+    surface_factory: SurfaceFactory,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
-    vertex_buffer: wgpu::Buffer,
-    index_buffer: wgpu::Buffer,
-    index_count: u32,
-    uniform_buffer: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
+    texture_layout: wgpu::BindGroupLayout,
+    frame_buffer: wgpu::Buffer,
+    frame_bind_group: wgpu::BindGroup,
+    object_layout: wgpu::BindGroupLayout,
+    object_buffer: wgpu::Buffer,
+    object_bind_group: wgpu::BindGroup,
+    object_capacity: u32,
+    object_stride: u32,
     depth: DepthTarget,
+    white: GpuTexture,
+    meshes: HashMap<MeshId, GpuMesh>,
+    materials: HashMap<MaterialId, GpuMaterial>,
 }
 
 impl Renderer {
     /// Creates the device and the surface for `window`.
     ///
-    /// The renderer keeps a shared handle to the window, because the surface must outlive the
-    /// frame it was configured for.
-    pub async fn new(window: Arc<Window>) -> Result<Self, RendererError> {
+    /// The window handle is kept so that a lost surface can be recreated on the same window;
+    /// nothing else about the window is used here. `width` and `height` are the drawable size in
+    /// physical pixels.
+    pub async fn new<W>(window: Arc<W>, width: u32, height: u32) -> Result<Self, RendererError>
+    where
+        W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
+    {
         // Metal, Vulkan and D3D12 read the display handle from the window at surface creation, so
         // the instance does not need one up front.
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -138,8 +203,7 @@ impl Renderer {
             .await
             .map_err(RendererError::Adapter)?;
 
-        // The prototype asks for nothing beyond what a device has by default; a feature is
-        // requested when a pass needs it, not in advance.
+        // A feature is requested when a pass needs it, not in advance.
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("thermik"),
@@ -152,7 +216,7 @@ impl Renderer {
             .await
             .map_err(RendererError::Device)?;
 
-        let (width, height) = window.size();
+        let (width, height) = (width.max(1), height.max(1));
         let capabilities = surface.get_capabilities(&adapter);
 
         // An sRGB format makes the shader's linear colours land on screen unchanged.
@@ -182,31 +246,24 @@ impl Renderer {
             alpha_mode,
             view_formats: Vec::new(),
         };
-
         surface.configure(&device, &config);
+
+        let frame_layout = buffer_layout(&device, "thermik frame", false);
+        let object_layout = buffer_layout(&device, "thermik object", true);
+        let texture_layout = texture_layout(&device);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("thermik shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
 
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("thermik uniforms"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("thermik"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
+            bind_group_layouts: &[
+                Some(&frame_layout),
+                Some(&object_layout),
+                Some(&texture_layout),
+            ],
             immediate_size: 0,
         });
 
@@ -217,7 +274,7 @@ impl Renderer {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(Vertex::LAYOUT)],
+                buffers: &[Some(VERTEX_LAYOUT)],
             },
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -242,55 +299,73 @@ impl Renderer {
             cache: None,
         });
 
-        let (vertices, indices) = mesh::cube();
-
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("thermik vertices"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("thermik indices"),
-            contents: bytemuck::cast_slice(&indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("thermik uniforms"),
-            size: size_of::<Uniforms>() as wgpu::BufferAddress,
+        let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("thermik frame uniforms"),
+            size: size_of::<FrameUniforms>() as wgpu::BufferAddress,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("thermik uniforms"),
-            layout: &bind_group_layout,
+        let frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("thermik frame uniforms"),
+            layout: &frame_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
+                resource: frame_buffer.as_entire_binding(),
             }],
         });
 
+        // One object slot is enough for an empty frame and avoids a zero-sized buffer.
+        let object_capacity = 1;
+        let object_stride = align_up(
+            size_of::<ObjectUniforms>() as u32,
+            device.limits().min_uniform_buffer_offset_alignment,
+        );
+        let object_buffer = object_buffer(&device, object_stride, object_capacity);
+        let object_bind_group = object_bind_group(&device, &object_layout, &object_buffer);
+
+        let white = texture::create(
+            &device,
+            &queue,
+            &texture_layout,
+            "thermik white",
+            &TextureData {
+                width: 1,
+                height: 1,
+                pixels: vec![255, 255, 255, 255],
+            },
+        );
+
         let depth = DepthTarget::new(&device, config.width, config.height);
 
-        let renderer = Self {
+        let factory_window = window.clone();
+        let surface_factory = Box::new(
+            move |instance: &wgpu::Instance| -> Result<
+                wgpu::Surface<'static>,
+                wgpu::CreateSurfaceError,
+            > { instance.create_surface(factory_window.clone()) },
+        );
+
+        Ok(Self {
             instance,
-            window,
             surface,
+            surface_factory,
             device,
             queue,
             config,
             pipeline,
-            vertex_buffer,
-            index_buffer,
-            index_count: indices.len() as u32,
-            uniform_buffer,
-            bind_group,
+            texture_layout,
+            frame_buffer,
+            frame_bind_group,
+            object_layout,
+            object_buffer,
+            object_bind_group,
+            object_capacity,
+            object_stride,
             depth,
-        };
-
-        Ok(renderer)
+            white,
+            meshes: HashMap::new(),
+            materials: HashMap::new(),
+        })
     }
 
     /// Size of the drawing area in physical pixels.
@@ -317,18 +392,96 @@ impl Renderer {
         self.depth = DepthTarget::new(&self.device, width, height);
     }
 
-    /// Draws and presents one frame with `model` placed as the camera sees it.
-    pub fn render(&mut self, camera: &OrbitCamera, model: Mat4) -> Result<(), RenderError> {
-        self.upload(&Uniforms {
-            view_projection: camera.view_projection(self.aspect()).to_cols_array_2d(),
-            model: model.to_cols_array_2d(),
-        });
+    /// Uploads a mesh, replacing any earlier upload with the same handle.
+    pub fn upload_mesh(&mut self, id: MeshId, mesh: &MeshData) {
+        if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+            self.meshes.remove(&id);
+            return;
+        }
+        let vertex_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("thermik vertices"),
+                contents: bytemuck::cast_slice(&mesh.vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        let index_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("thermik indices"),
+                contents: bytemuck::cast_slice(&mesh.indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+        self.meshes.insert(
+            id,
+            GpuMesh {
+                vertex_buffer,
+                index_buffer,
+                index_count: mesh.indices.len() as u32,
+            },
+        );
+    }
 
+    /// Uploads a material and its texture, replacing any earlier upload with the same handle.
+    pub fn upload_material(
+        &mut self,
+        id: MaterialId,
+        material: &MaterialData,
+        texture_data: Option<&TextureData>,
+    ) {
+        let bind_group = match texture_data {
+            Some(data) => {
+                texture::create(
+                    &self.device,
+                    &self.queue,
+                    &self.texture_layout,
+                    "thermik material",
+                    data,
+                )
+                .bind_group
+            }
+            None => self.white.bind_group.clone(),
+        };
+        self.materials.insert(
+            id,
+            GpuMaterial {
+                base_color: material.base_color,
+                bind_group,
+            },
+        );
+    }
+
+    /// Draws and presents one frame.
+    pub fn render(&mut self, frame: &FrameData<'_>) -> Result<(), RenderError> {
         if self.config.width == 0 || self.config.height == 0 {
             return Ok(());
         }
 
-        let frame = match self.surface.get_current_texture() {
+        let order = draw_order(frame.items);
+        self.ensure_object_capacity(order.len());
+
+        self.queue.write_buffer(
+            &self.frame_buffer,
+            0,
+            bytemuck::bytes_of(&FrameUniforms {
+                view_projection: frame.view_projection.to_cols_array_2d(),
+            }),
+        );
+        for (index, item) in order.iter().enumerate() {
+            let material = self
+                .materials
+                .get(&item.material)
+                .ok_or(RenderError::MissingMaterial(item.material))?;
+            let uniforms = ObjectUniforms {
+                model: item.transform.to_cols_array_2d(),
+                base_color: material.base_color,
+            };
+            let offset = index as u64 * self.object_stride as u64;
+            self.queue
+                .write_buffer(&self.object_buffer, offset, bytemuck::bytes_of(&uniforms));
+        }
+
+        let frame_texture = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Outdated => {
@@ -342,17 +495,16 @@ impl Renderer {
             wgpu::CurrentSurfaceTexture::Lost => {
                 // macOS drops the drawable when the display or its resolution changes; a fresh
                 // surface on the same window is enough to recover.
-                self.surface = self
-                    .instance
-                    .create_surface(self.window.clone())
-                    .map_err(RenderError::Surface)?;
+                let surface =
+                    (self.surface_factory)(&self.instance).map_err(RenderError::Surface)?;
+                self.surface = surface;
                 self.surface.configure(&self.device, &self.config);
                 return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Validation => return Err(RenderError::Validation),
         };
 
-        let view = frame
+        let view = frame_texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -388,22 +540,149 @@ impl Renderer {
             });
 
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-            pass.draw_indexed(0..self.index_count, 0, 0..1);
+            pass.set_bind_group(0, &self.frame_bind_group, &[]);
+            for (index, item) in order.iter().enumerate() {
+                let mesh = self
+                    .meshes
+                    .get(&item.mesh)
+                    .ok_or(RenderError::MissingMesh(item.mesh))?;
+                let material = self
+                    .materials
+                    .get(&item.material)
+                    .ok_or(RenderError::MissingMaterial(item.material))?;
+                let offset = index as u32 * self.object_stride;
+                pass.set_bind_group(1, &self.object_bind_group, &[offset]);
+                pass.set_bind_group(2, &material.bind_group, &[]);
+                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            }
         }
 
         self.queue.submit(Some(encoder.finish()));
-        self.queue.present(frame);
+        self.queue.present(frame_texture);
         Ok(())
     }
 
-    /// Uploads the matrices the shader reads.
-    fn upload(&self, uniforms: &Uniforms) {
-        self.queue
-            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(uniforms));
+    fn ensure_object_capacity(&mut self, count: usize) {
+        let needed = count.max(1) as u32;
+        if needed <= self.object_capacity {
+            return;
+        }
+        self.object_capacity = needed;
+        self.object_buffer = object_buffer(&self.device, self.object_stride, needed);
+        self.object_bind_group =
+            object_bind_group(&self.device, &self.object_layout, &self.object_buffer);
     }
+}
+
+/// Sorts draw items by layer, keeping the extraction order within a layer.
+fn draw_order(items: &[DrawItem]) -> Vec<&DrawItem> {
+    let mut ordered: Vec<&DrawItem> = items.iter().collect();
+    ordered.sort_by_key(|item| item.layer);
+    ordered
+}
+
+fn buffer_layout(
+    device: &wgpu::Device,
+    label: &str,
+    has_dynamic_offset: bool,
+) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    })
+}
+
+fn texture_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("thermik texture"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    })
+}
+
+fn object_buffer(device: &wgpu::Device, stride: u32, capacity: u32) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("thermik object uniforms"),
+        size: stride as wgpu::BufferAddress * capacity as wgpu::BufferAddress,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn object_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buffer: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("thermik object uniforms"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer,
+                offset: 0,
+                size: wgpu::BufferSize::new(size_of::<ObjectUniforms>() as u64),
+            }),
+        }],
+    })
+}
+
+fn align_up(value: u32, alignment: u32) -> u32 {
+    value.div_ceil(alignment) * alignment
+}
+
+/// The per-frame uniforms the vertex shader reads.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct FrameUniforms {
+    view_projection: [[f32; 4]; 4],
+}
+
+/// The per-object uniforms the vertex and fragment shaders read.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct ObjectUniforms {
+    model: [[f32; 4]; 4],
+    base_color: [f32; 4],
+}
+
+struct GpuMesh {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+}
+
+struct GpuMaterial {
+    base_color: [f32; 4],
+    bind_group: wgpu::BindGroup,
 }
 
 /// The depth texture, recreated whenever the surface size changes.
@@ -434,5 +713,42 @@ impl DepthTarget {
             _texture: texture,
             view,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(mesh: u32, layer: i16) -> DrawItem {
+        DrawItem {
+            mesh: MeshId(mesh),
+            material: MaterialId(0),
+            transform: Mat4::IDENTITY,
+            layer,
+        }
+    }
+
+    #[test]
+    fn draw_items_are_ordered_by_layer() {
+        let items = [item(1, 2), item(2, 0), item(3, 1), item(4, 0)];
+        let ordered = draw_order(&items);
+        let layers: Vec<i16> = ordered.iter().map(|item| item.layer).collect();
+        assert_eq!(layers, vec![0, 0, 1, 2]);
+    }
+
+    #[test]
+    fn items_in_one_layer_keep_their_order() {
+        let items = [item(1, 0), item(2, 0), item(3, 0)];
+        let ordered = draw_order(&items);
+        let meshes: Vec<u32> = ordered.iter().map(|item| item.mesh.0).collect();
+        assert_eq!(meshes, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn a_missing_mesh_names_the_handle() {
+        let message = RenderError::MissingMesh(MeshId(7)).to_string();
+        assert!(message.contains("mesh 7"));
+        assert!(message.contains("never uploaded"));
     }
 }

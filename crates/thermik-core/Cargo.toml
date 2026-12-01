@@ -9,3 +9,4 @@ workspace = true
 
 [dependencies]
 glam = "0.33.12"
+bytemuck = { version = "1.25.2", features = ["derive"] }

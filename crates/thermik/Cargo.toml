@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+pollster = "1.0.3"
 thermik-core = { path = "../thermik-core" }
 thermik-render = { path = "../thermik-render" }
 thermik-assets = { path = "../thermik-assets" }

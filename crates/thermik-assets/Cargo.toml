@@ -9,3 +9,5 @@ workspace = true
 
 [dependencies]
 gltf = "1.4.1"
+glam = "0.33.12"
+thermik-core = { path = "../thermik-core" }

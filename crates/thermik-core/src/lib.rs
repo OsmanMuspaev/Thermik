@@ -1,1 +1,22 @@
 //! Scene, ECS, time and events.
+//!
+//! Nothing here knows about `wgpu`, a window or a GPU: the whole crate is testable without a
+//! graphics device, and that is the point of the dependency rule.
+
+mod camera;
+mod entity;
+mod mesh;
+mod scene;
+mod time;
+mod transform;
+mod world;
+
+pub use camera::Camera;
+pub use entity::Entity;
+pub use mesh::{
+    MaterialData, MaterialId, MeshData, MeshId, MeshInstance, TextureData, TextureId, Vertex,
+};
+pub use scene::{Children, DrawLayer, GlobalTransform, Parent, Scene, SceneError, Spin};
+pub use time::Time;
+pub use transform::Transform;
+pub use world::World;
