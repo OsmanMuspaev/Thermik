@@ -3,7 +3,7 @@
 **English** · [Русский](../ru/api.md)
 
 The goal: the fewest lines for typical tasks. This page describes the API as it exists in
-v0.2.0; names may still change until v1.
+v0.3.0; names may still change until v1.
 
 ## Shape
 
@@ -21,10 +21,14 @@ fn main() -> thermik::Result<()> {
 }
 ```
 
+The scene declares no light, so the engine adds one sun with its default direction, colour and
+intensity. Without it the model would be black, and a black screen reads as a broken engine rather
+than a choice.
+
 The same program is `crates/thermik/examples/load_model.rs`: ten non-empty, non-comment lines.
 The number is measured in [metrics](metrics.md), not promised.
 
-## What v0.2.0 contains
+## What v0.3.0 contains
 
 | Call | What it does |
 | --- | --- |
@@ -32,15 +36,28 @@ The number is measured in [metrics](metrics.md), not promised.
 | `.window(title, width, height)` | Sets the title and the size in logical pixels |
 | `.scene(|scene| ...)` | Describes the scene; the closure cannot fail |
 | `model(path)` | A glTF model, resolved as described below |
-| `.spin(radians_per_second)` | Turns the model around its Y axis every frame |
+| `.at(x, y, z)` | Places the model's origin at a point in world units |
+| `.scale(factor)` | Uniform size multiplier; one is the size in the file |
+| `.rotate_y(radians)` | Turns the model around its own Y axis |
+| `.spin(radians_per_second)` | Turns the model every frame, on top of its placement |
 | `.layer(number)` | Draw layer; higher layers cover lower ones |
 | `camera()` | The scene camera, looking at the origin |
 | `.at(x, y, z)` | Places the camera at an eye position |
-| `scene.add(item)` | Adds a model or a camera, returns its entity |
+| `light::sun()` | The scene's directional light, white from above by default |
+| `.direction(x, y, z)` | Direction the light travels, toward the scene |
+| `.color(r, g, b)` | Linear RGB colour |
+| `.intensity(multiplier)` | Brightness multiplier, not a physical unit |
+| `light::point()` | A point light at the origin, fading to nothing at its radius |
+| `.at(x, y, z)` | Places a point light in world units |
+| `.radius(world_units)` | Distance at which the point light reaches zero |
+| `scene.add(item)` | Adds a model, a camera or a light, returns its entity |
 | `.run()` | Loads the assets, opens the window and runs until it closes |
 
-`thermik::prelude` brings `App`, `model`, `camera`, `Error` and `Result` in one line. Nothing in
-the prelude requires another crate to be named.
+One sun and up to eight point lights reach the shader. Further point lights are ignored rather
+than silently shifting the uniform data, and several suns are not supported in v0.3.0.
+
+`thermik::prelude` brings `App`, `model`, `camera`, `light`, `Error` and `Result` in one line.
+Nothing in the prelude requires another crate to be named.
 
 ## Rules the API follows
 
@@ -58,6 +75,9 @@ the prelude requires another crate to be named.
    bare numbers where the unit is not obvious.
 6. **No global state.** Two `App` instances in one process do not interfere: the scene, the asset
    cache and the renderer belong to the instance.
+7. **A default exists when its absence would look like a bug.** The camera, the sun and the
+   exposure are filled in by the engine, because a scene without them is not dark, it is broken
+   from the user's point of view. Declaring one replaces the default.
 
 ## Assets and paths
 
@@ -65,16 +85,18 @@ the prelude requires another crate to be named.
   anchored at compile time to `CARGO_MANIFEST_DIR` of the crate that ships the examples, so
   `cargo run --example load_model` works from any working directory.
 - An absolute path is used as written, which is how an application points at its own files in
-  v0.2.0. A configurable asset root arrives with the asset pipeline.
+  v0.3.0. A configurable asset root arrives with the asset pipeline.
 - A missing file stops the run before the window opens and names the full path that was searched,
   not just the file name.
 
 ## Deliberately absent
 
-- `light::sun()` and any lighting: M3. A call that changes nothing on screen would be worse than
-  no call.
-- A general per-frame update callback, several cameras, 2D drawing, animation and physics: each
-  arrives with the milestone that needs it.
+- Normal maps, occlusion, emissive, image-based lighting and transparency: later milestones.
+  v0.3.0 shades base colour, metallic and roughness only.
+- A public exposure call: the renderer holds one exposure constant until a milestone needs the
+  call. A setter that no example uses would be a guess about its shape.
+- A general per-frame update callback, several cameras, several suns, 2D drawing, animation and
+  physics: each arrives with the milestone that needs it.
 
 ## Escape hatch
 

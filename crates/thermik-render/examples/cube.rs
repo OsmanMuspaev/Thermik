@@ -13,10 +13,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 use thermik_core::{Camera, MaterialData, MaterialId, MeshData, MeshId, Vertex};
 use thermik_platform::{Control, Event, KeyCode, MouseButton, Window, WindowOptions};
-use thermik_render::{DrawItem, FrameData, Renderer};
+use thermik_render::{DirectionalLightItem, DrawItem, FrameData, Lights, Renderer};
 
 /// Radians of camera turn per pixel of mouse movement.
 const ORBIT_PER_PIXEL: f32 = 0.01;
@@ -97,6 +97,7 @@ fn main() -> ExitCode {
                 ..MaterialData::default()
             },
             None,
+            None,
         );
 
         Ok::<_, thermik_render::RendererError>(App {
@@ -150,7 +151,16 @@ fn handle(app: &mut App, event: Event) -> Control {
             };
             let frame = FrameData {
                 view_projection: app.camera.view_projection(app.renderer.aspect()),
+                camera_position: app.camera.eye(),
                 items: std::slice::from_ref(&item),
+                lights: Lights {
+                    sun: Some(DirectionalLightItem {
+                        direction: Vec3::new(-0.4, -1.0, -0.3).normalize(),
+                        color: Vec3::ONE,
+                        intensity: 3.0,
+                    }),
+                    points: &[],
+                },
             };
             if let Err(error) = app.renderer.render(&frame) {
                 eprintln!("{error}");

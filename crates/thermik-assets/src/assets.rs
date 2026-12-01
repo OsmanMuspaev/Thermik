@@ -184,6 +184,32 @@ mod tests {
             .expect("the texture is in the store");
         assert_eq!((texture.width, texture.height), (8, 8));
         assert_eq!(texture.pixels.len(), 8 * 8 * 4);
+        assert_eq!(texture.color_space, thermik_core::TextureColorSpace::Srgb);
+        assert_eq!(material.metallic_roughness_texture, None);
+    }
+
+    #[test]
+    fn the_packed_metallic_roughness_texture_is_linear_data() {
+        let mut assets = test_assets();
+        let model = assets
+            .load_model("metal_sphere.gltf")
+            .expect("the reference scene asset loads");
+
+        let (_, material_id) = model.nodes[0].meshes[0];
+        let material = assets
+            .material(material_id)
+            .expect("the material is in the store");
+        assert_eq!(material.metallic, 1.0);
+        assert_eq!(material.roughness, 1.0);
+
+        let texture_id = material
+            .metallic_roughness_texture
+            .expect("the material has a packed texture");
+        let texture = assets
+            .texture(texture_id)
+            .expect("the texture is in the store");
+        assert_eq!((texture.width, texture.height), (8, 8));
+        assert_eq!(texture.color_space, thermik_core::TextureColorSpace::Linear);
     }
 
     #[test]

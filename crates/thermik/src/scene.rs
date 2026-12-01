@@ -39,6 +39,12 @@ pub struct ModelSpec {
     pub(crate) path: String,
     pub(crate) spin: Option<f32>,
     pub(crate) layer: i16,
+    /// Position in world units.
+    pub(crate) placement: [f32; 3],
+    /// Uniform size multiplier.
+    pub(crate) scale: f32,
+    /// Turn around the model's own Y axis, in radians.
+    pub(crate) rotation_y: f32,
 }
 
 /// A model file, resolved against the example assets directory.
@@ -49,6 +55,9 @@ pub fn model(path: &str) -> ModelSpec {
         path: path.to_string(),
         spin: None,
         layer: DrawLayer::DEFAULT.0,
+        placement: [0.0; 3],
+        scale: 1.0,
+        rotation_y: 0.0,
     }
 }
 
@@ -64,11 +73,34 @@ impl ModelSpec {
         self.layer = layer;
         self
     }
+
+    /// Places the model's origin at a point in world units.
+    pub fn at(mut self, x: f32, y: f32, z: f32) -> Self {
+        self.placement = [x, y, z];
+        self
+    }
+
+    /// Scales the model uniformly; one is its size in the file.
+    pub fn scale(mut self, factor: f32) -> Self {
+        self.scale = factor;
+        self
+    }
+
+    /// Turns the model around its Y axis, in radians.
+    ///
+    /// The turn is part of the placement; [`ModelSpec::spin`] adds motion on top of it.
+    pub fn rotate_y(mut self, radians: f32) -> Self {
+        self.rotation_y = radians;
+        self
+    }
 }
 
 impl IntoSceneItem for ModelSpec {
     fn add_to(self, builder: &mut SceneBuilder) -> Entity {
-        let root = builder.scene.spawn();
+        let placement = Transform::at(self.placement[0], self.placement[1], self.placement[2])
+            .scaled(self.scale)
+            .rotated_y(self.rotation_y);
+        let root = builder.scene.spawn_with_transform(placement);
         if let Some(radians_per_second) = self.spin {
             builder.scene.insert(root, Spin::new(radians_per_second));
         }
@@ -185,6 +217,30 @@ mod tests {
         assert!((translation.x - 1.0).abs() < 1e-5);
         assert!((translation.y - 2.0).abs() < 1e-5);
         assert!((translation.z - 3.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn placement_reaches_the_root_transform() {
+        let mut builder = SceneBuilder::new();
+        let entity = builder.add(
+            model("cube.glb")
+                .at(1.0, 2.0, 3.0)
+                .scale(2.0)
+                .rotate_y(std::f32::consts::FRAC_PI_2),
+        );
+
+        let transform = builder
+            .scene
+            .get::<Transform>(entity)
+            .expect("the root carries the placement");
+        assert!((transform.translation.x - 1.0).abs() < 1e-5);
+        assert!((transform.translation.y - 2.0).abs() < 1e-5);
+        assert!((transform.translation.z - 3.0).abs() < 1e-5);
+        assert!((transform.scale.x - 2.0).abs() < 1e-5);
+        assert!((transform.scale.y - 2.0).abs() < 1e-5);
+        let half_turn = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((transform.rotation.y - half_turn).abs() < 1e-5);
+        assert!((transform.rotation.w - half_turn).abs() < 1e-5);
     }
 
     #[test]

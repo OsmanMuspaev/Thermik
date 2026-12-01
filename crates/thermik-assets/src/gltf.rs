@@ -9,7 +9,8 @@ use std::path::Path;
 
 use glam::Vec3;
 use thermik_core::{
-    MaterialData, MaterialId, MeshData, MeshId, TextureData, TextureId, Transform, Vertex,
+    MaterialData, MaterialId, MeshData, MeshId, TextureColorSpace, TextureData, TextureId,
+    Transform, Vertex,
 };
 
 use crate::error::AssetError;
@@ -32,6 +33,7 @@ pub(crate) fn import_model(
 
     let image_ids = import_textures(&document, &images, textures);
     let (material_ids, default_material) = import_materials(&document, &image_ids, materials);
+    mark_color_spaces(&document, &image_ids, textures);
     let mesh_ids = import_meshes(&document, &buffers, meshes);
 
     let mut nodes = Vec::with_capacity(document.nodes().len());
@@ -102,6 +104,7 @@ fn import_textures(
             width: data.width,
             height: data.height,
             pixels: to_rgba8(data),
+            color_space: TextureColorSpace::Srgb,
         });
         image_ids.insert(image.index(), id);
     }
@@ -119,12 +122,16 @@ fn import_materials(
         let texture = pbr
             .base_color_texture()
             .and_then(|info| image_ids.get(&info.texture().source().index()).copied());
+        let metallic_roughness_texture = pbr
+            .metallic_roughness_texture()
+            .and_then(|info| image_ids.get(&info.texture().source().index()).copied());
         let id = MaterialId(materials.len() as u32);
         materials.push(MaterialData {
             base_color: pbr.base_color_factor(),
             metallic: pbr.metallic_factor(),
             roughness: pbr.roughness_factor(),
             texture,
+            metallic_roughness_texture,
         });
         // A material produced by the crate's default has no index, but the document's own
         // materials always do.
@@ -137,6 +144,33 @@ fn import_materials(
     let default_material = MaterialId(materials.len() as u32);
     materials.push(MaterialData::default());
     (material_ids, default_material)
+}
+
+/// Marks each image as colour or data from the slots that reference it.
+///
+/// glTF defines base colour as sRGB and metallic-roughness as linear. An image used in both
+/// slots is invalid input; linear wins, because a data texture read through the sRGB curve
+/// changes every roughness value, while a colour texture read linearly only looks brighter.
+fn mark_color_spaces(
+    document: &gltf::Document,
+    image_ids: &HashMap<usize, TextureId>,
+    textures: &mut [TextureData],
+) {
+    let mut linear = std::collections::HashSet::new();
+    for material in document.materials() {
+        let pbr = material.pbr_metallic_roughness();
+        if let Some(info) = pbr.metallic_roughness_texture() {
+            linear.insert(info.texture().source().index());
+        }
+    }
+
+    for (image, id) in image_ids {
+        if linear.contains(image) {
+            if let Some(texture) = textures.get_mut(id.0 as usize) {
+                texture.color_space = TextureColorSpace::Linear;
+            }
+        }
+    }
 }
 
 fn import_meshes(

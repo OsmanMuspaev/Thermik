@@ -5,10 +5,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use thermik_assets::Assets;
-use thermik_core::{DrawLayer, GlobalTransform, MeshInstance, Scene, Time};
+use thermik_core::{
+    DirectionalLight, DrawLayer, GlobalTransform, MeshInstance, PointLight, Scene, Time,
+};
 use thermik_platform::{Control, Event, KeyCode, MouseButton, RunError, Window, WindowOptions};
-use thermik_render::{DrawItem, FrameData, Renderer};
+use thermik_render::{
+    DirectionalLightItem, DrawItem, FrameData, Lights, PointLightItem, Renderer, MAX_POINT_LIGHTS,
+};
 
+use crate::bench::FrameTimer;
 use crate::error::Error;
 use crate::scene::{attach_model, SceneBuilder};
 use crate::Result;
@@ -27,6 +32,7 @@ pub struct App {
     options: WindowOptions,
     builder: SceneBuilder,
     frame_limit: Option<u64>,
+    benchmark: bool,
 }
 
 impl Default for App {
@@ -41,10 +47,14 @@ impl App {
         let frame_limit = std::env::var("THERMIK_FRAMES")
             .ok()
             .and_then(|value| value.parse().ok());
+        // Frame-time numbers are only published from a release build, but the switch is read
+        // here so that every example can be measured without a second entry point.
+        let benchmark = std::env::var_os("THERMIK_BENCH").is_some();
         Self {
             options: WindowOptions::default(),
             builder: SceneBuilder::new(),
             frame_limit,
+            benchmark,
         }
     }
 
@@ -73,13 +83,20 @@ impl App {
             options,
             builder,
             frame_limit,
+            benchmark,
         } = self;
         let (scene, assets) = prepare(builder)?;
 
         let create = move |window: Arc<Window>| {
             let (width, height) = window.size();
             let renderer = pollster::block_on(Renderer::new(window, width, height))?;
-            Ok::<_, Error>(Running::new(renderer, scene, &assets, frame_limit))
+            Ok::<_, Error>(Running::new(
+                renderer,
+                scene,
+                &assets,
+                frame_limit,
+                benchmark,
+            ))
         };
 
         match thermik_platform::run(options, create, handle) {
@@ -97,6 +114,17 @@ fn prepare(mut builder: SceneBuilder) -> Result<(Scene, Assets)> {
         let model = assets.load_model(&spec.path)?;
         attach_model(&mut builder.scene, root, &model, spec.layer);
     }
+    // A scene that declares no light would draw every surface black, which reads as a broken
+    // engine rather than a choice. One default sun is the same good default as the camera.
+    let has_light = builder
+        .scene
+        .entities()
+        .any(|entity| builder.scene.get::<DirectionalLight>(entity).is_some());
+    if !has_light {
+        let entity = builder.scene.spawn();
+        builder.scene.insert(entity, DirectionalLight::default());
+    }
+
     builder.scene.camera()?;
     Ok((builder.scene, assets))
 }
@@ -123,6 +151,10 @@ struct Running {
     frames: u64,
     frame_limit: Option<u64>,
     items: Vec<DrawItem>,
+    sun: Option<DirectionalLightItem>,
+    points: Vec<PointLightItem>,
+    started: Instant,
+    timer: FrameTimer,
 }
 
 impl Running {
@@ -131,13 +163,17 @@ impl Running {
         scene: Scene,
         assets: &Assets,
         frame_limit: Option<u64>,
+        benchmark: bool,
     ) -> Self {
         for (id, mesh) in assets.meshes() {
             renderer.upload_mesh(id, mesh);
         }
         for (id, material) in assets.materials() {
-            let texture = material.texture.and_then(|id| assets.texture(id));
-            renderer.upload_material(id, material, texture);
+            let base_color = material.texture.and_then(|id| assets.texture(id));
+            let metallic_roughness = material
+                .metallic_roughness_texture
+                .and_then(|id| assets.texture(id));
+            renderer.upload_material(id, material, base_color, metallic_roughness);
         }
 
         Self {
@@ -151,15 +187,20 @@ impl Running {
             frames: 0,
             frame_limit,
             items: Vec::new(),
+            sun: None,
+            points: Vec::new(),
+            started: Instant::now(),
+            timer: FrameTimer::new(benchmark),
         }
     }
 
     fn redraw(&mut self) -> Control {
         let now = Instant::now();
-        let step = now
-            .duration_since(self.last_frame)
-            .as_secs_f32()
-            .min(Time::MAX_STEP);
+        let interval = now.duration_since(self.last_frame);
+        // The measurement uses the unclamped interval: a stall is exactly what the share of slow
+        // frames exists to show, and clamping it to the simulation step would hide it.
+        self.timer.record(self.started.elapsed(), interval);
+        let step = interval.as_secs_f32().min(Time::MAX_STEP);
         self.last_frame = now;
         self.time.tick(step);
 
@@ -173,8 +214,8 @@ impl Running {
         self.scene.update(&self.time);
 
         let aspect = self.renderer.aspect();
-        let view_projection = match self.scene.camera() {
-            Ok(camera) => camera.view_projection(aspect),
+        let (view_projection, camera_position) = match self.scene.camera() {
+            Ok(camera) => (camera.view_projection(aspect), camera.eye()),
             Err(error) => {
                 eprintln!("{error}");
                 return Control::Exit;
@@ -182,9 +223,15 @@ impl Running {
         };
 
         extract_into(&self.scene, &mut self.items);
+        extract_lights(&self.scene, &mut self.sun, &mut self.points);
         let frame = FrameData {
             view_projection,
+            camera_position,
             items: &self.items,
+            lights: Lights {
+                sun: self.sun,
+                points: &self.points,
+            },
         };
         if let Err(error) = self.renderer.render(&frame) {
             eprintln!("{error}");
@@ -196,6 +243,12 @@ impl Running {
             return Control::Exit;
         }
         Control::Continue
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.timer.report();
     }
 }
 
@@ -222,6 +275,40 @@ fn extract_into(scene: &Scene, items: &mut Vec<DrawItem>) {
             transform: global.0,
             layer,
         });
+    }
+}
+
+/// Reads the lights of the scene into renderer data.
+///
+/// Only the first directional light is used and at most [`MAX_POINT_LIGHTS`] point lights are
+/// passed on; the shader's uniform array has a fixed size, so the rest are ignored rather than
+/// silently shifting the data.
+fn extract_lights(
+    scene: &Scene,
+    sun: &mut Option<DirectionalLightItem>,
+    points: &mut Vec<PointLightItem>,
+) {
+    *sun = None;
+    points.clear();
+    for entity in scene.entities() {
+        if let Some(light) = scene.get::<DirectionalLight>(entity) {
+            if sun.is_none() {
+                *sun = Some(DirectionalLightItem {
+                    direction: light.direction,
+                    color: light.color,
+                    intensity: light.intensity,
+                });
+            }
+        } else if let Some(light) = scene.get::<PointLight>(entity) {
+            if points.len() < MAX_POINT_LIGHTS {
+                points.push(PointLightItem {
+                    position: light.position,
+                    color: light.color,
+                    intensity: light.intensity,
+                    radius: light.radius,
+                });
+            }
+        }
     }
 }
 
@@ -364,6 +451,40 @@ mod tests {
             .filter(|entity| scene.get::<MeshInstance>(*entity).is_some())
             .count();
         assert_eq!(drawables, 2);
+    }
+
+    #[test]
+    fn a_scene_without_lights_gets_the_default_sun() {
+        let app = App::new().scene(|scene| {
+            scene.add(crate::model("cube.glb"));
+            scene.add(crate::camera());
+        });
+        let (scene, _assets) = prepare(app.builder).expect("the test model loads");
+
+        let suns = scene
+            .entities()
+            .filter(|entity| scene.get::<DirectionalLight>(*entity).is_some())
+            .count();
+        assert_eq!(suns, 1);
+    }
+
+    #[test]
+    fn extraction_keeps_one_sun_and_stops_at_the_point_light_limit() {
+        let mut scene = Scene::new();
+        let sun = scene.spawn();
+        scene.insert(sun, DirectionalLight::new());
+        for index in 0..MAX_POINT_LIGHTS + 3 {
+            let entity = scene.spawn();
+            scene.insert(entity, PointLight::new().at(index as f32, 0.0, 0.0));
+        }
+
+        let mut extracted_sun = None;
+        let mut points = Vec::new();
+        extract_lights(&scene, &mut extracted_sun, &mut points);
+
+        assert!(extracted_sun.is_some());
+        assert_eq!(points.len(), MAX_POINT_LIGHTS);
+        assert_eq!(points[0].position.x, 0.0);
     }
 
     #[test]

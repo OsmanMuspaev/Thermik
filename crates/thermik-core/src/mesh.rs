@@ -27,7 +27,21 @@ pub struct MeshData {
     pub indices: Vec<u32>,
 }
 
-/// An image decoded to 8-bit RGBA in the sRGB colour space.
+/// How the bytes of a texture are meant to be read.
+///
+/// glTF stores two kinds of image: colour, encoded in sRGB, and data such as roughness and
+/// metallic, stored linearly. Sampling the second kind as sRGB shifts every value, which turns a
+/// correct material into a wrong one without any error being raised.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextureColorSpace {
+    /// Colour data, encoded in sRGB; the GPU converts it to linear when it is sampled.
+    #[default]
+    Srgb,
+    /// Non-colour data, used as stored.
+    Linear,
+}
+
+/// An image decoded to 8-bit RGBA.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextureData {
     /// Width in pixels.
@@ -36,22 +50,24 @@ pub struct TextureData {
     pub height: u32,
     /// `width * height * 4` bytes, row-major, no padding.
     pub pixels: Vec<u8>,
+    /// Whether the bytes are colour or data.
+    pub color_space: TextureColorSpace,
 }
 
 /// A material's parameters, as read from the asset.
-///
-/// M2 draws with the base colour and its texture; metallic and roughness are carried because the
-/// glTF file has them and M3 needs them, not because this milestone shades with them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MaterialData {
     /// Base colour factor, linear, RGBA.
     pub base_color: [f32; 4],
-    /// Metallic factor, 0 to 1.
+    /// Metallic factor, 0 to 1, multiplied with the blue channel of the packed texture.
     pub metallic: f32,
-    /// Roughness factor, 0 to 1.
+    /// Roughness factor, 0 to 1, multiplied with the green channel of the packed texture.
     pub roughness: f32,
     /// Base colour texture, when the material has one.
     pub texture: Option<TextureId>,
+    /// Packed metallic-roughness texture: green is roughness, blue is metallic, red and alpha
+    /// are unused. Linear data, never sRGB.
+    pub metallic_roughness_texture: Option<TextureId>,
 }
 
 impl Default for MaterialData {
@@ -61,6 +77,7 @@ impl Default for MaterialData {
             metallic: 0.0,
             roughness: 1.0,
             texture: None,
+            metallic_roughness_texture: None,
         }
     }
 }

@@ -10,7 +10,7 @@ guessed in advance.
 | Simplicity | Lines of code to a window with a rotating model | ~10–15 (reference) |
 | Performance | Frame rate on a reference scene, no manual tuning | Not below the comparison engine (for example Bevy) with default settings; exact target after measurement |
 | Effect of automation | Frame rate with automation and without it, same scene | Difference recorded and reproducible |
-| Frame stability | Share of frames longer than the target frame time | Set after measurement |
+| Frame stability | Share of frames longer than 25 ms, a missed slot at 60 Hz | Under 1% on the reference scene |
 | Size | Size of an empty application | Set after the first build |
 | Startup | Time to the first frame | Baseline recorded below |
 | Errors | Coverage of the clear-error list by tests | 100% of the list in [features](features.md#clear-errors-and-hints) |
@@ -46,13 +46,25 @@ Where a number is stored, it goes next to the benchmark that produced it, so it 
 | --- | --- | --- | --- | --- |
 | Simplicity — lines to a window with a rotating model | 10 non-empty, non-comment lines | Not machine-dependent | commit `e4f0ca7`, any build | `awk 'NF && $1 !~ /^\/\// {n++} END {print n}' crates/thermik/examples/load_model.rs`; blank lines and lines starting with `//` are excluded, and the same file is what `cargo run --example load_model` runs |
 | Startup — time to the first frame | 269 ms, median of 7 runs (252 to 692 ms) | Apple M5, integrated GPU, 24 GB, macOS 27.2.1 | `--release`, commit `8f9e183`, no feature flags | `THERMIK_FRAMES=1`; wall clock from process start to exit after the first presented frame; window 1280×720, focused |
+| Frame time — `many_lights` | Median 16.67 ms (60.0 fps) across two complete runs, average 58.8–60.0 fps; 49.3–49.7% of intervals over 16.67 ms and 0.00–0.09% over 25 ms | Apple M5, integrated GPU, 24 GB, macOS 27.2.1 | `--release`, commit `5607294`, no feature flags | `THERMIK_FRAMES=1200 THERMIK_BENCH=1 cargo run --release --example many_lights`; window 1280×720, focused, display awake; first second discarded; two complete runs, the third blocked by a locked display |
 
-The spread is the cold start: the first run of a session takes about 700 ms, every later one about
-260 ms. The median is reported, as the protocol asks.
+The startup spread is the cold start: the first run of a session takes about 700 ms, every later
+one about 260 ms. The median is reported, as the protocol asks.
 
-The frame-rate rows stay empty on purpose: they need the reference scenes and a benchmark harness,
-which arrive with M3 and later. The size row waits for the empty application that M10 defines;
-measuring an example binary would answer a different question.
+The frame-time row needs its explanation, because two of its numbers look contradictory. The
+built-in panel delivers a frame every 16.68 ms, so the median is the refresh interval, not the
+engine's capacity, and the share over exactly 16.67 ms is jitter around that interval rather than
+stutter. The second share, over 25 ms, counts frames that missed a whole slot and is the number a
+person feels; across the runs it was between zero and one frame in a thousand.
+
+The protocol asks for three runs and this row has two. The third could not be taken: once the
+display locks, the window stops waiting for the vertical blank, the loop runs as fast as it can and
+the whole run falls inside the discarded first second. The benchmark now says that out loud instead
+of printing nothing. The row is therefore a median of two, and a third run with the screen awake
+would settle it; the command above is the whole recipe.
+
+The size row waits for the empty application that M10 defines; measuring an example binary would
+answer a different question.
 
 ## What is deliberately not measured
 

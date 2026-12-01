@@ -9,6 +9,64 @@
 - Shadows: start simple, add complexity only when a scene needs it.
 - Post-processing: tone mapping, bloom when required.
 
+## Light and materials (M3)
+
+M3 shades with the Cook-Torrance model in the metallic-roughness form glTF already stores. The
+normal distribution is GGX, the geometry term is Smith's with the Schlick-GGX approximation, and
+Fresnel is Schlick's. The diffuse lobe is multiplied by `(1 - F)` and by `(1 - metallic)`: energy
+that is reflected cannot also be scattered, and a metal has no diffuse lobe at all. The packed
+metallic-roughness texture is read from glTF, green as roughness and blue as metallic, multiplied
+by the material factors.
+
+Normals go through the inverse transpose of the model's linear part, computed on the CPU and
+passed in the object uniform. Multiplying a normal by the model matrix, which M2 did, tilts it
+wrongly under non-uniform scale.
+
+### Surface and colour space
+
+**Decision: the surface is an sRGB format and the shader writes linear colour.** The hardware
+performs the only encoding step in the frame, so the shader cannot double-encode by accident, and
+a pale picture cannot be mistaken for a lighting bug. The renderer refuses to start when the
+surface offers no sRGB format instead of falling back to a linear one: the fallback would move the
+encoding step into the shader, where the two paths would have to stay in sync forever.
+
+Textures are split by kind. Base colour is authored in sRGB and uploaded as `Rgba8UnormSrgb`, so
+the sampler converts it to linear. Metallic-roughness is data and is uploaded as `Rgba8Unorm`; a
+data texture read through the sRGB curve changes every roughness value without raising an error.
+The loader marks each image from the glTF slot that references it.
+
+### Lights
+
+A scene has one directional light and up to eight point lights; the shader's uniform array has a
+fixed size and extraction stops at it. Point lights fall off as the inverse square with a smooth
+window that reaches zero at the radius, because a hard cutoff leaves a visible step on the floor.
+A hemispheric ambient term, a cheap stand-in for the sky and the ground, keeps shadowed sides from
+going pure black. There is no image-based lighting in M3.
+
+### Shadows
+
+One 2048 by 2048 depth map, drawn in a depth-only pass. The light camera is an orthographic
+projection fitted to the bounds of the extracted objects, not to a fixed box, so the map follows
+the scene. Casters are pushed into the surface along their normal by two shadow texels before
+projection: a depth bias alone cannot remove acne without detaching an object from its own shadow.
+A small constant and slope bias cover the rest, and the main pass samples a 3 by 3 kernel. Outside
+the map the surface counts as lit, so geometry beyond it cannot be darkened by a caster that is not
+there.
+
+The light camera depends on the objects, not on the view camera, so moving the camera cannot make
+the shadow edge crawl.
+
+### Tone mapping
+
+The frame is multiplied by an exposure constant, mapped through the fitted ACES curve, and dithered
+by half a step of interleaved gradient noise in encoded space before the surface encodes it. The
+dither turns 8-bit banding in smooth gradients into grain that the eye does not read as an error.
+Exposure is one constant in the renderer; the public call for it arrives with the milestone that
+needs it.
+
+**Not in M3:** normal maps, occlusion, emissive, image-based lighting and transparency. Each is
+separate work, and adding them would make the milestone larger than its goal.
+
 ## Preparing for upscalers
 
 This is planned from the start, not added later. Every modern upscaler needs the engine to
