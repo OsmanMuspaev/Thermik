@@ -12,6 +12,10 @@ commits since the previous tag, in terms of what a user can see — not in terms
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.3.0] - 2026-12-02
+
 ### Added
 
 - Materials are metallic-roughness PBR: a metal tints its highlight with its base colour and loses
