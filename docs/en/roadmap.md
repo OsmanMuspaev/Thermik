@@ -45,17 +45,17 @@ foundation the next one stands on. Parallel work is allowed only as a spike.
 **Size:** S. **Covers:** nothing from the original stage list. **Goal:** a workspace that builds,
 checks itself and has its versions pinned, so no later milestone argues about tooling.
 
-- [ ] Workspace with the empty crates from [architecture](architecture.md)
-- [ ] `rust-toolchain.toml` pinning the stable toolchain
-- [ ] `cargo fmt` and `cargo clippy` configured, CI green for the first time
-- [ ] Spike: compatible versions of `wgpu`, `winit`, `rapier`, `gltf`, recorded in
-      [architecture](architecture.md#technology-stack)
-- [ ] Spike: GPU timestamp queries on Apple Silicon — available, accurate, what overhead
-- [ ] Probe binary that prints adapter information and supported features, kept next to the
+- [x] Workspace with the empty crates from [architecture](architecture.md)
+- [x] `rust-toolchain.toml` pinning the stable toolchain
+- [x] `cargo fmt` and `cargo clippy` configured, CI green for the first time
+- [x] Spike: compatible versions of `wgpu`, `winit`, `rapier`, `gltf`, recorded in
+      [architecture](architecture.md#pinned-versions)
+- [x] Spike: GPU timestamp queries on Apple Silicon — available, accurate, what overhead
+- [x] Probe binary that prints adapter information and supported features, kept next to the
       renderer so the result can be reproduced
-- [ ] Spike: MetalFX reachable through `wgpu-hal` — yes or no, and at what cost
-- [ ] Decide the math library, `glam` or `nalgebra`; record it in [risks](risks.md#open-questions)
-- [ ] Decide the benchmark harness: criterion, or a custom frame-time loop
+- [x] Spike: MetalFX reachable through `wgpu-hal` — yes or no, and at what cost
+- [x] Decide the math library, `glam` or `nalgebra`; record it in [risks](risks.md#open-questions)
+- [x] Decide the benchmark harness: criterion, or a custom frame-time loop
 
 **Exit criteria:** `cargo build`, `cargo clippy`, `cargo test` pass; CI is green, or — while no
 remote exists — the exact command sequence CI runs passes locally; the version matrix, the math
