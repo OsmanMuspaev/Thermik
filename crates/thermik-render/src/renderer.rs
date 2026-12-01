@@ -9,7 +9,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 use thermik_core::{MaterialData, MaterialId, MeshData, MeshId, TextureData, Vertex};
 use wgpu::rwh::{HasDisplayHandle, HasWindowHandle};
 use wgpu::util::DeviceExt;
@@ -21,6 +21,25 @@ const SHADER: &str = include_str!("shader.wgsl");
 
 /// Depth format with enough precision that a cube of edge one shows no fighting.
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// Most point lights the shader evaluates. The uniform array is fixed at this size, and the
+/// extraction stops adding lights beyond it.
+pub const MAX_POINT_LIGHTS: usize = 8;
+
+/// Exposure multiplier applied before tone mapping.
+///
+/// It is a constant in one place rather than a number in the shader: the public API for exposure
+/// arrives with the milestone that needs it, but there must be a single value to change.
+const EXPOSURE: f32 = 1.0;
+
+/// Ambient light from above, standing in for the sky.
+const AMBIENT_SKY: [f32; 3] = [0.060, 0.075, 0.100];
+
+/// Ambient light from below, standing in for bounced ground light.
+const AMBIENT_GROUND: [f32; 3] = [0.025, 0.022, 0.020];
+
+/// Multiplier on both ambient terms; one value so the whole term can be dimmed at once.
+const AMBIENT_STRENGTH: f32 = 1.0;
 
 /// The background the frame starts from.
 const CLEAR_COLOR: wgpu::Color = wgpu::Color {
@@ -50,12 +69,48 @@ pub struct DrawItem {
     pub layer: i16,
 }
 
+/// One directional light, extracted from the scene.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DirectionalLightItem {
+    /// Direction the light travels, from the source toward the scene. Unit length.
+    pub direction: Vec3,
+    /// Linear RGB colour.
+    pub color: Vec3,
+    /// Brightness multiplier.
+    pub intensity: f32,
+}
+
+/// One point light, extracted from the scene.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointLightItem {
+    /// Position in world units.
+    pub position: Vec3,
+    /// Linear RGB colour.
+    pub color: Vec3,
+    /// Brightness multiplier before the distance falloff.
+    pub intensity: f32,
+    /// Distance at which the light reaches zero, in world units.
+    pub radius: f32,
+}
+
+/// The lights of one frame.
+pub struct Lights<'a> {
+    /// The single directional light; several are not supported in M3.
+    pub sun: Option<DirectionalLightItem>,
+    /// Point lights, at most [`MAX_POINT_LIGHTS`]; the rest are ignored by the renderer.
+    pub points: &'a [PointLightItem],
+}
+
 /// Everything one frame needs from the scene.
 pub struct FrameData<'a> {
     /// Projection times view, from the active camera.
     pub view_projection: Mat4,
+    /// Camera position in world units, for the view vector of the BRDF.
+    pub camera_position: Vec3,
     /// Objects to draw, in any order; the renderer sorts them by layer.
     pub items: &'a [DrawItem],
+    /// Lights that reach the frame.
+    pub lights: Lights<'a>,
 }
 
 /// Why the renderer could not be created.
@@ -491,9 +546,7 @@ impl Renderer {
         self.queue.write_buffer(
             &self.frame_buffer,
             0,
-            bytemuck::bytes_of(&FrameUniforms {
-                view_projection: frame.view_projection.to_cols_array_2d(),
-            }),
+            bytemuck::bytes_of(&frame_uniforms(frame)),
         );
         for (index, item) in order.iter().enumerate() {
             let material = self
@@ -697,11 +750,94 @@ fn align_up(value: u32, alignment: u32) -> u32 {
     value.div_ceil(alignment) * alignment
 }
 
-/// The per-frame uniforms the vertex shader reads.
+/// The per-frame uniforms the vertex and fragment shaders read.
+///
+/// Every member is 16-byte aligned or sits in a 16-byte slot, which is what the uniform address
+/// space of WGSL requires; a `vec3` in an array would otherwise be padded behind our back and the
+/// data would arrive shifted with no compile error.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct FrameUniforms {
     view_projection: [[f32; 4]; 4],
+    light_view_projection: [[f32; 4]; 4],
+    camera_position: [f32; 4],
+    exposure: f32,
+    ambient_strength: f32,
+    shadow_texel: f32,
+    shadow_normal_offset: f32,
+    ambient_sky: [f32; 4],
+    ambient_ground: [f32; 4],
+    sun: SunUniform,
+    counts: [u32; 4],
+    points: [PointUniform; MAX_POINT_LIGHTS],
+}
+
+/// One directional light in uniform layout: direction and intensity in one vec4, colour in the
+/// next. The fourth component of the colour is unused but keeps the stride at 16 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct SunUniform {
+    direction_intensity: [f32; 4],
+    color: [f32; 4],
+}
+
+/// One point light in uniform layout: position and radius in one vec4, colour and intensity in
+/// the next.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct PointUniform {
+    position_radius: [f32; 4],
+    color_intensity: [f32; 4],
+}
+
+fn frame_uniforms(frame: &FrameData<'_>) -> FrameUniforms {
+    let sun = frame.lights.sun.unwrap_or(DirectionalLightItem {
+        direction: Vec3::NEG_Y,
+        color: Vec3::ZERO,
+        intensity: 0.0,
+    });
+    let point_count = frame.lights.points.len().min(MAX_POINT_LIGHTS);
+    let mut points = [PointUniform::zeroed(); MAX_POINT_LIGHTS];
+    for (slot, light) in points.iter_mut().zip(&frame.lights.points[..point_count]) {
+        *slot = PointUniform {
+            position_radius: [
+                light.position.x,
+                light.position.y,
+                light.position.z,
+                light.radius,
+            ],
+            color_intensity: [light.color.x, light.color.y, light.color.z, light.intensity],
+        };
+    }
+
+    FrameUniforms {
+        view_projection: frame.view_projection.to_cols_array_2d(),
+        // The shadow pass fills this in; until then the identity keeps the field harmless.
+        light_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
+        camera_position: frame.camera_position.extend(1.0).to_array(),
+        exposure: EXPOSURE,
+        ambient_strength: AMBIENT_STRENGTH,
+        shadow_texel: 0.0,
+        shadow_normal_offset: 0.0,
+        ambient_sky: [AMBIENT_SKY[0], AMBIENT_SKY[1], AMBIENT_SKY[2], 0.0],
+        ambient_ground: [AMBIENT_GROUND[0], AMBIENT_GROUND[1], AMBIENT_GROUND[2], 0.0],
+        sun: SunUniform {
+            direction_intensity: [
+                sun.direction.x,
+                sun.direction.y,
+                sun.direction.z,
+                sun.intensity,
+            ],
+            color: [sun.color.x, sun.color.y, sun.color.z, 0.0],
+        },
+        counts: [
+            u32::from(frame.lights.sun.is_some()),
+            point_count as u32,
+            0,
+            0,
+        ],
+        points,
+    }
 }
 
 /// The per-object uniforms the vertex and fragment shaders read.

@@ -7,4 +7,7 @@
 mod renderer;
 mod texture;
 
-pub use renderer::{DrawItem, FrameData, RenderError, Renderer, RendererError};
+pub use renderer::{
+    DirectionalLightItem, DrawItem, FrameData, Lights, PointLightItem, RenderError, Renderer,
+    RendererError, MAX_POINT_LIGHTS,
+};
