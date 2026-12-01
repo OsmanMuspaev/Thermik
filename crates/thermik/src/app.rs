@@ -136,8 +136,11 @@ impl Running {
             renderer.upload_mesh(id, mesh);
         }
         for (id, material) in assets.materials() {
-            let texture = material.texture.and_then(|id| assets.texture(id));
-            renderer.upload_material(id, material, texture);
+            let base_color = material.texture.and_then(|id| assets.texture(id));
+            let metallic_roughness = material
+                .metallic_roughness_texture
+                .and_then(|id| assets.texture(id));
+            renderer.upload_material(id, material, base_color, metallic_roughness);
         }
 
         Self {

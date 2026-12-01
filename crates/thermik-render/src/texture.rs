@@ -1,20 +1,20 @@
-//! One material as the GPU sees it: a texture bind group and the base colour.
+//! Uploading one image and binding the pair a material samples.
 
-use thermik_core::TextureData;
+use thermik_core::{TextureColorSpace, TextureData};
 
-/// A texture and its sampler, already bound together.
+/// A texture and its sampler, ready to be bound.
 pub(crate) struct GpuTexture {
-    pub(crate) bind_group: wgpu::BindGroup,
+    pub(crate) view: wgpu::TextureView,
+    pub(crate) sampler: wgpu::Sampler,
 }
 
-/// Uploads `data` and returns a bind group that samples it.
+/// Uploads `data` and returns the view and sampler that read it.
 ///
 /// Invalid data (zero size or a wrong byte count) becomes a white pixel rather than a panic: a
 /// bad texture should show up as a flat surface, not take the process down.
 pub(crate) fn create(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    layout: &wgpu::BindGroupLayout,
     label: &str,
     data: &TextureData,
 ) -> GpuTexture {
@@ -36,14 +36,19 @@ pub(crate) fn create(
         height,
         depth_or_array_layers: 1,
     };
+    // The format is what tells the GPU whether to undo the sRGB curve while sampling. Using one
+    // format for every image is the quiet way to corrupt roughness and metallic values.
+    let format = match data.color_space {
+        TextureColorSpace::Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+        TextureColorSpace::Linear => wgpu::TextureFormat::Rgba8Unorm,
+    };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size,
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        // Base colour textures are authored in sRGB; sampling converts them to linear.
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
@@ -69,20 +74,35 @@ pub(crate) fn create(
         ..Default::default()
     });
 
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    GpuTexture { view, sampler }
+}
+
+/// Binds a base colour texture and a packed metallic-roughness texture for one material.
+pub(crate) fn bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    label: &str,
+    base_color: &GpuTexture,
+    metallic_roughness: &GpuTexture,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some(label),
         layout,
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::TextureView(&view),
+                resource: wgpu::BindingResource::TextureView(&base_color.view),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::Sampler(&sampler),
+                resource: wgpu::BindingResource::TextureView(&metallic_roughness.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                // Both slots share the base colour sampler: filtering and repeat addressing are
+                // the same for colour and data in glTF.
+                resource: wgpu::BindingResource::Sampler(&base_color.sampler),
             },
         ],
-    });
-
-    GpuTexture { bind_group }
+    })
 }

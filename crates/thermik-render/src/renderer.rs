@@ -14,7 +14,7 @@ use thermik_core::{MaterialData, MaterialId, MeshData, MeshId, TextureData, Vert
 use wgpu::rwh::{HasDisplayHandle, HasWindowHandle};
 use wgpu::util::DeviceExt;
 
-use crate::texture::{self, GpuTexture};
+use crate::texture;
 
 /// The shader every draw call uses.
 const SHADER: &str = include_str!("shader.wgsl");
@@ -69,6 +69,8 @@ pub enum RendererError {
     Device(wgpu::RequestDeviceError),
     /// The surface reports no supported format, which means it is not usable at all.
     NoFormat,
+    /// The surface offers no sRGB format, so the frame cannot be encoded exactly once.
+    NoSrgbFormat,
 }
 
 impl fmt::Display for RendererError {
@@ -95,6 +97,14 @@ impl fmt::Display for RendererError {
                 formatter,
                 "the surface supports no texture format, so nothing can be drawn into it.\n\
                  What to do: report this with the adapter name printed by the probe example."
+            ),
+            Self::NoSrgbFormat => write!(
+                formatter,
+                "the surface offers no sRGB format, so the shader's linear colour cannot be \
+                 encoded exactly once.\n\
+                 What to do: report this with the adapter name printed by the probe example; \
+                 drawing into a linear format would either wash the picture out or need a second \
+                 encoding step, and both are worse than stopping here."
             ),
         }
     }
@@ -171,7 +181,6 @@ pub struct Renderer {
     object_capacity: u32,
     object_stride: u32,
     depth: DepthTarget,
-    white: GpuTexture,
     meshes: HashMap<MeshId, GpuMesh>,
     materials: HashMap<MaterialId, GpuMaterial>,
 }
@@ -219,14 +228,16 @@ impl Renderer {
         let (width, height) = (width.max(1), height.max(1));
         let capabilities = surface.get_capabilities(&adapter);
 
-        // An sRGB format makes the shader's linear colours land on screen unchanged.
+        // Chosen: an sRGB surface, with the shader writing linear colour. The hardware then
+        // performs the only encoding step in the frame, so the shader cannot double-encode by
+        // accident. There is deliberately no fallback to a linear format: the shader would have
+        // to encode, and the two paths would drift apart.
         let format = capabilities
             .formats
             .iter()
             .copied()
             .find(wgpu::TextureFormat::is_srgb)
-            .or_else(|| capabilities.formats.first().copied())
-            .ok_or(RendererError::NoFormat)?;
+            .ok_or(RendererError::NoSrgbFormat)?;
 
         let alpha_mode = capabilities
             .alpha_modes
@@ -323,18 +334,6 @@ impl Renderer {
         let object_buffer = object_buffer(&device, object_stride, object_capacity);
         let object_bind_group = object_bind_group(&device, &object_layout, &object_buffer);
 
-        let white = texture::create(
-            &device,
-            &queue,
-            &texture_layout,
-            "thermik white",
-            &TextureData {
-                width: 1,
-                height: 1,
-                pixels: vec![255, 255, 255, 255],
-            },
-        );
-
         let depth = DepthTarget::new(&device, config.width, config.height);
 
         let factory_window = window.clone();
@@ -362,7 +361,6 @@ impl Renderer {
             object_capacity,
             object_stride,
             depth,
-            white,
             meshes: HashMap::new(),
             materials: HashMap::new(),
         })
@@ -422,26 +420,56 @@ impl Renderer {
         );
     }
 
-    /// Uploads a material and its texture, replacing any earlier upload with the same handle.
+    /// Uploads a material and its textures, replacing any earlier upload with the same handle.
     pub fn upload_material(
         &mut self,
         id: MaterialId,
         material: &MaterialData,
-        texture_data: Option<&TextureData>,
+        base_color: Option<&TextureData>,
+        metallic_roughness: Option<&TextureData>,
     ) {
-        let bind_group = match texture_data {
-            Some(data) => {
-                texture::create(
-                    &self.device,
-                    &self.queue,
-                    &self.texture_layout,
-                    "thermik material",
-                    data,
-                )
-                .bind_group
-            }
-            None => self.white.bind_group.clone(),
+        let base_color = match base_color {
+            Some(data) => texture::create(&self.device, &self.queue, "thermik base colour", data),
+            None => texture::create(
+                &self.device,
+                &self.queue,
+                "thermik white",
+                &TextureData {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![255, 255, 255, 255],
+                    color_space: thermik_core::TextureColorSpace::Srgb,
+                },
+            ),
         };
+        // A white pixel in every channel is the neutral element of both factors: G and B of 255
+        // mean roughness and metallic of one, so an absent texture leaves the factors untouched.
+        let metallic_roughness = match metallic_roughness {
+            Some(data) => texture::create(
+                &self.device,
+                &self.queue,
+                "thermik metallic roughness",
+                data,
+            ),
+            None => texture::create(
+                &self.device,
+                &self.queue,
+                "thermik white linear",
+                &TextureData {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![255, 255, 255, 255],
+                    color_space: thermik_core::TextureColorSpace::Linear,
+                },
+            ),
+        };
+        let bind_group = texture::bind_group(
+            &self.device,
+            &self.texture_layout,
+            "thermik material",
+            &base_color,
+            &metallic_roughness,
+        );
         self.materials.insert(
             id,
             GpuMaterial {
@@ -619,6 +647,16 @@ fn texture_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,

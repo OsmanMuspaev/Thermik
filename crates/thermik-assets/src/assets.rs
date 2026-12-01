@@ -184,6 +184,8 @@ mod tests {
             .expect("the texture is in the store");
         assert_eq!((texture.width, texture.height), (8, 8));
         assert_eq!(texture.pixels.len(), 8 * 8 * 4);
+        assert_eq!(texture.color_space, thermik_core::TextureColorSpace::Srgb);
+        assert_eq!(material.metallic_roughness_texture, None);
     }
 
     #[test]

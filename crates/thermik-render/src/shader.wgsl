@@ -10,7 +10,8 @@ struct ObjectUniforms {
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 @group(1) @binding(0) var<uniform> object: ObjectUniforms;
 @group(2) @binding(0) var base_color_texture: texture_2d<f32>;
-@group(2) @binding(1) var base_color_sampler: sampler;
+@group(2) @binding(1) var metallic_roughness_texture: texture_2d<f32>;
+@group(2) @binding(2) var base_color_sampler: sampler;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -36,6 +37,8 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    // The sampler undoes the sRGB curve of the colour texture only; the packed texture is bound
+    // as linear data, so its values arrive as authored.
     let albedo = textureSample(base_color_texture, base_color_sampler, input.uv) * object.base_color;
     // One fixed direction, not a light: it keeps the shape readable until M3 brings real lights.
     let to_light = normalize(vec3<f32>(0.35, 0.85, 0.4));

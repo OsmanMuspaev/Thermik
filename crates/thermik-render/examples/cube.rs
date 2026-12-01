@@ -97,6 +97,7 @@ fn main() -> ExitCode {
                 ..MaterialData::default()
             },
             None,
+            None,
         );
 
         Ok::<_, thermik_render::RendererError>(App {
