@@ -5,6 +5,7 @@
 
 mod camera;
 mod entity;
+mod mesh;
 mod scene;
 mod time;
 mod transform;
@@ -12,6 +13,9 @@ mod world;
 
 pub use camera::Camera;
 pub use entity::Entity;
+pub use mesh::{
+    MaterialData, MaterialId, MeshData, MeshId, MeshInstance, TextureData, TextureId, Vertex,
+};
 pub use scene::{Children, DrawLayer, GlobalTransform, Parent, Scene, SceneError, Spin};
 pub use time::Time;
 pub use transform::Transform;

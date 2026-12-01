@@ -2140,7 +2140,9 @@ dependencies = [
 name = "thermik-assets"
 version = "0.1.1"
 dependencies = [
+ "glam 0.33.12",
  "gltf",
+ "thermik-core",
 ]
 
 [[package]]
@@ -2155,6 +2157,7 @@ version = "0.1.1"
 name = "thermik-core"
 version = "0.1.1"
 dependencies = [
+ "bytemuck",
  "glam 0.33.12",
 ]
 
