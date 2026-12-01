@@ -45,10 +45,14 @@ impl FrameTimer {
         self.samples.push(interval);
     }
 
-    /// Prints the summary, if there is anything to report.
+    /// Prints the summary, or why there is none.
     pub(crate) fn report(&self) {
-        if let Some(summary) = self.summary() {
-            println!("{summary}");
+        if !self.enabled {
+            return;
+        }
+        match self.summary() {
+            Some(summary) => println!("{summary}"),
+            None => println!("bench: the run ended inside the one-second warmup; nothing measured"),
         }
     }
 
