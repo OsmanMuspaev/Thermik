@@ -165,6 +165,10 @@ format.
 - **Self-review before requesting review.** Read your own diff; most problems are visible there.
 - **No merge commits from `dev` into the branch.** Rebase instead.
 
+The one exception to squash is the release pull request (`dev` → `main`): it must be merged with
+a **merge commit**. Squashing it would flatten `main` into a copy of `dev` and destroy the
+release boundaries the branch exists for.
+
 ## Releases
 
 `main` holds released states. It is the only branch with merge commits, and that is deliberate:
