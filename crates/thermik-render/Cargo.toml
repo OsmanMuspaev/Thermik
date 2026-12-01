@@ -9,3 +9,6 @@ workspace = true
 
 [dependencies]
 wgpu = "30.0.2"
+
+[dev-dependencies]
+pollster = "1.0.3"
