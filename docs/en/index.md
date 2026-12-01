@@ -38,7 +38,7 @@ Read these before touching the repository:
 | [Public API](api.md) | API goals, a draft example, override rules |
 | [Features](features.md) | Automatic performance, error messages, profiler overlay, hot reload, replay, 2D in 3D, packaging, size and startup |
 | [Rendering](rendering.md) | Renderer baseline, upscaler preparation, MetalFX and fallbacks |
-| [Roadmap](roadmap.md) | Twelve stages with exit criteria |
+| [Roadmap](roadmap.md) | Milestones with task lists, exit criteria and the deferred list |
 | [Metrics](metrics.md) | What is measured, how, and against what |
 | [Workflow](workflow.md) | Branch model, commit format, review and release flow, CI checks |
 | [Code style](style.md) | Rust formatting, naming, comment and error-message rules |
@@ -49,6 +49,8 @@ Read these before touching the repository:
 
 - English and Russian trees mirror each other file by file. Every page carries a language
   switch at the top; keep the pair in sync when editing.
+- Two files are English-only by nature and are not translated: `LICENSE` (legal text must stay
+  verbatim) and `CHANGELOG.md` (written from commit messages).
 - Documents describe the current intent. When the code and a document disagree, the code wins
   and the document is a bug.
 - Diagrams are ASCII or Mermaid, so they stay readable in a terminal and in review diffs.

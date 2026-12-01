@@ -35,7 +35,7 @@ top, and the two trees mirror each other file by file.
 | [Public API](docs/en/api.md) | API goals and shape |
 | [Features](docs/en/features.md) | The differentiating features in detail |
 | [Rendering](docs/en/rendering.md) | Renderer design and upscaler preparation |
-| [Roadmap](docs/en/roadmap.md) | Development stages and their exit criteria |
+| [Roadmap](docs/en/roadmap.md) | Milestones, their task lists and exit criteria |
 | [Metrics](docs/en/metrics.md) | How success is measured |
 | [Workflow](docs/en/workflow.md) | Branches, commits, pull requests, releases, CI |
 | [Code style](docs/en/style.md) | Formatting, naming, comments |
