@@ -6,5 +6,6 @@
 
 mod mesh;
 mod renderer;
+mod uniforms;
 
 pub use renderer::{RenderError, Renderer, RendererError};

@@ -24,18 +24,88 @@ impl Vertex {
     };
 }
 
-/// A single triangle in clip space, the smallest thing that proves the pipeline is assembled.
-pub(crate) const TRIANGLE: &[Vertex] = &[
-    Vertex {
-        position: [0.0, 0.55, 0.0],
-        color: [0.9, 0.2, 0.2],
+/// Half the edge of the cube, so a cube of edge one sits on the origin.
+const HALF: f32 = 0.5;
+
+/// One side of the cube: four corners in order and the colour the side is painted.
+struct Face {
+    corners: [[f32; 3]; 4],
+    color: [f32; 3],
+}
+
+/// Six sides, each its own colour, so a turn is visible without a light model.
+const FACES: [Face; 6] = [
+    Face {
+        corners: [
+            [HALF, -HALF, HALF],
+            [HALF, -HALF, -HALF],
+            [HALF, HALF, -HALF],
+            [HALF, HALF, HALF],
+        ],
+        color: [0.85, 0.25, 0.22],
     },
-    Vertex {
-        position: [-0.6, -0.45, 0.0],
-        color: [0.2, 0.9, 0.3],
+    Face {
+        corners: [
+            [-HALF, -HALF, -HALF],
+            [-HALF, -HALF, HALF],
+            [-HALF, HALF, HALF],
+            [-HALF, HALF, -HALF],
+        ],
+        color: [0.24, 0.70, 0.35],
     },
-    Vertex {
-        position: [0.6, -0.45, 0.0],
-        color: [0.2, 0.35, 0.9],
+    Face {
+        corners: [
+            [-HALF, HALF, HALF],
+            [HALF, HALF, HALF],
+            [HALF, HALF, -HALF],
+            [-HALF, HALF, -HALF],
+        ],
+        color: [0.28, 0.45, 0.88],
+    },
+    Face {
+        corners: [
+            [-HALF, -HALF, -HALF],
+            [HALF, -HALF, -HALF],
+            [HALF, -HALF, HALF],
+            [-HALF, -HALF, HALF],
+        ],
+        color: [0.90, 0.78, 0.25],
+    },
+    Face {
+        corners: [
+            [-HALF, -HALF, HALF],
+            [HALF, -HALF, HALF],
+            [HALF, HALF, HALF],
+            [-HALF, HALF, HALF],
+        ],
+        color: [0.75, 0.35, 0.80],
+    },
+    Face {
+        corners: [
+            [HALF, -HALF, -HALF],
+            [-HALF, -HALF, -HALF],
+            [-HALF, HALF, -HALF],
+            [HALF, HALF, -HALF],
+        ],
+        color: [0.25, 0.75, 0.80],
     },
 ];
+
+/// A cube of edge one, centred on the origin, as vertices and triangle indices.
+pub(crate) fn cube() -> (Vec<Vertex>, Vec<u16>) {
+    let mut vertices = Vec::with_capacity(FACES.len() * 4);
+    let mut indices = Vec::with_capacity(FACES.len() * 6);
+
+    for face in &FACES {
+        let base = vertices.len() as u16;
+        for corner in face.corners {
+            vertices.push(Vertex {
+                position: corner,
+                color: face.color,
+            });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    (vertices, indices)
+}
