@@ -118,6 +118,11 @@ impl Assets {
 mod tests {
     use super::*;
 
+    fn test_assets() -> Assets {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../thermik/examples/assets");
+        Assets::new(root)
+    }
+
     #[test]
     fn relative_paths_are_resolved_against_the_root() {
         let assets = Assets::new("/games/assets");
@@ -146,5 +151,50 @@ mod tests {
 
         assert!(message.contains("missing.glb"));
         assert!(message.contains("/games/assets/missing.glb"));
+    }
+
+    #[test]
+    fn the_test_model_has_a_root_with_two_children() {
+        let mut assets = test_assets();
+        let model = assets.load_model("cube.glb").expect("the test model loads");
+
+        assert_eq!(model.roots, vec![0]);
+        assert_eq!(model.nodes.len(), 3);
+        assert_eq!(model.nodes[0].children, vec![1, 2]);
+        assert_eq!(model.nodes[1].meshes.len(), 1);
+        assert_eq!(model.nodes[2].meshes.len(), 1);
+    }
+
+    #[test]
+    fn the_test_model_carries_geometry_materials_and_a_texture() {
+        let mut assets = test_assets();
+        let model = assets.load_model("cube.glb").expect("the test model loads");
+
+        let (mesh_id, material_id) = model.nodes[1].meshes[0];
+        let mesh = assets.mesh(mesh_id).expect("the mesh is in the store");
+        assert_eq!(mesh.vertices.len(), 24);
+        assert_eq!(mesh.indices.len(), 36);
+
+        let material = assets
+            .material(material_id)
+            .expect("the material is in the store");
+        let texture_id = material.texture.expect("the checker material is textured");
+        let texture = assets
+            .texture(texture_id)
+            .expect("the texture is in the store");
+        assert_eq!((texture.width, texture.height), (8, 8));
+        assert_eq!(texture.pixels.len(), 8 * 8 * 4);
+    }
+
+    #[test]
+    fn the_same_file_is_read_from_disk_once() {
+        let mut assets = test_assets();
+        let first = assets.load_model("cube.glb").expect("the test model loads");
+        let second = assets
+            .load_model("cube.glb")
+            .expect("the cached model loads");
+
+        assert!(Rc::ptr_eq(&first, &second));
+        assert_eq!(assets.disk_reads, 1);
     }
 }
