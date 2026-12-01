@@ -1,0 +1,126 @@
+name: CI
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  commit-message:
+    name: commit message
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validate pull request title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -eu
+
+          types='feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert'
+          pattern="^($types)(\([a-z0-9._/-]+\))?!?: [a-z0-9].*$"
+
+          if [ "${#TITLE}" -gt 72 ]; then
+            echo "::error::Title is ${#TITLE} characters, the limit is 72."
+            exit 1
+          fi
+
+          case "$TITLE" in
+            *. )
+              echo "::error::Title must not end with a period."
+              exit 1
+              ;;
+          esac
+
+          # Reverts quote the original title verbatim, so they skip the lowercase rule.
+          case "$TITLE" in
+            revert:*)
+              echo "OK: $TITLE"
+              exit 0
+              ;;
+          esac
+
+          if ! printf '%s' "$TITLE" | grep -Eq "$pattern"; then
+            echo "::error::Title must look like: feat(render): add motion vector pass"
+            exit 1
+          fi
+
+          echo "OK: $TITLE"
+
+  docs:
+    name: docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: English and Russian trees mirror each other
+        run: |
+          set -eu
+          failed=0
+          for lang in en ru; do
+            if [ "$lang" = en ]; then other=ru; else other=en; fi
+            for file in docs/"$lang"/*.md; do
+              [ -e "$file" ] || continue
+              base=$(basename "$file")
+              if [ ! -f "docs/$other/$base" ]; then
+                echo "::error file=$file::missing translation docs/$other/$base"
+                failed=1
+              fi
+            done
+          done
+          exit "$failed"
+
+  rust:
+    name: rust
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Detect workspace
+        id: workspace
+        run: |
+          if [ -f Cargo.toml ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No Cargo.toml at the repository root yet, Rust checks are skipped."
+          fi
+
+      - name: Install toolchain
+        if: steps.workspace.outputs.present == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        if: steps.workspace.outputs.present == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        if: steps.workspace.outputs.present == 'true'
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        if: steps.workspace.outputs.present == 'true'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        if: steps.workspace.outputs.present == 'true'
+        run: cargo test --workspace
+
+      - name: Documentation
+        if: steps.workspace.outputs.present == 'true'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
