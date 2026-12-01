@@ -43,6 +43,18 @@ impl Transform {
         }
     }
 
+    /// Scales uniformly along every axis; one is unchanged size.
+    pub fn scaled(mut self, factor: f32) -> Self {
+        self.scale = Vec3::splat(factor);
+        self
+    }
+
+    /// Rotates around the entity's own Y axis, in radians.
+    pub fn rotated_y(mut self, radians: f32) -> Self {
+        self.rotation = Quat::from_rotation_y(radians);
+        self
+    }
+
     /// Takes a matrix apart into translation, rotation and scale.
     ///
     /// glTF stores node transforms as matrices, and the scene stores them decomposed so that a
@@ -82,5 +94,20 @@ mod tests {
     #[test]
     fn the_identity_matrix_comes_from_the_default() {
         assert_eq!(Transform::default().matrix(), Mat4::IDENTITY);
+    }
+
+    #[test]
+    fn a_scaled_transform_changes_size_on_every_axis() {
+        let transform = Transform::IDENTITY.scaled(2.5);
+        assert!((transform.scale - Vec3::splat(2.5)).length() < 1e-5);
+        let corner = transform.matrix().transform_point3(Vec3::ONE);
+        assert!((corner - Vec3::splat(2.5)).length() < 1e-5);
+    }
+
+    #[test]
+    fn a_y_rotation_turns_the_forward_axis() {
+        let transform = Transform::IDENTITY.rotated_y(std::f32::consts::FRAC_PI_2);
+        let forward = transform.rotation * Vec3::Z;
+        assert!((forward - Vec3::X).length() < 1e-5);
     }
 }
