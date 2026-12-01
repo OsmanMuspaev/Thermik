@@ -13,6 +13,7 @@ use thermik_render::{
     DirectionalLightItem, DrawItem, FrameData, Lights, PointLightItem, Renderer, MAX_POINT_LIGHTS,
 };
 
+use crate::bench::FrameTimer;
 use crate::error::Error;
 use crate::scene::{attach_model, SceneBuilder};
 use crate::Result;
@@ -31,6 +32,7 @@ pub struct App {
     options: WindowOptions,
     builder: SceneBuilder,
     frame_limit: Option<u64>,
+    benchmark: bool,
 }
 
 impl Default for App {
@@ -45,10 +47,14 @@ impl App {
         let frame_limit = std::env::var("THERMIK_FRAMES")
             .ok()
             .and_then(|value| value.parse().ok());
+        // Frame-time numbers are only published from a release build, but the switch is read
+        // here so that every example can be measured without a second entry point.
+        let benchmark = std::env::var_os("THERMIK_BENCH").is_some();
         Self {
             options: WindowOptions::default(),
             builder: SceneBuilder::new(),
             frame_limit,
+            benchmark,
         }
     }
 
@@ -77,13 +83,20 @@ impl App {
             options,
             builder,
             frame_limit,
+            benchmark,
         } = self;
         let (scene, assets) = prepare(builder)?;
 
         let create = move |window: Arc<Window>| {
             let (width, height) = window.size();
             let renderer = pollster::block_on(Renderer::new(window, width, height))?;
-            Ok::<_, Error>(Running::new(renderer, scene, &assets, frame_limit))
+            Ok::<_, Error>(Running::new(
+                renderer,
+                scene,
+                &assets,
+                frame_limit,
+                benchmark,
+            ))
         };
 
         match thermik_platform::run(options, create, handle) {
@@ -140,6 +153,8 @@ struct Running {
     items: Vec<DrawItem>,
     sun: Option<DirectionalLightItem>,
     points: Vec<PointLightItem>,
+    started: Instant,
+    timer: FrameTimer,
 }
 
 impl Running {
@@ -148,6 +163,7 @@ impl Running {
         scene: Scene,
         assets: &Assets,
         frame_limit: Option<u64>,
+        benchmark: bool,
     ) -> Self {
         for (id, mesh) in assets.meshes() {
             renderer.upload_mesh(id, mesh);
@@ -173,15 +189,18 @@ impl Running {
             items: Vec::new(),
             sun: None,
             points: Vec::new(),
+            started: Instant::now(),
+            timer: FrameTimer::new(benchmark),
         }
     }
 
     fn redraw(&mut self) -> Control {
         let now = Instant::now();
-        let step = now
-            .duration_since(self.last_frame)
-            .as_secs_f32()
-            .min(Time::MAX_STEP);
+        let interval = now.duration_since(self.last_frame);
+        // The measurement uses the unclamped interval: a stall is exactly what the share of slow
+        // frames exists to show, and clamping it to the simulation step would hide it.
+        self.timer.record(self.started.elapsed(), interval);
+        let step = interval.as_secs_f32().min(Time::MAX_STEP);
         self.last_frame = now;
         self.time.tick(step);
 
@@ -224,6 +243,12 @@ impl Running {
             return Control::Exit;
         }
         Control::Continue
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.timer.report();
     }
 }
 

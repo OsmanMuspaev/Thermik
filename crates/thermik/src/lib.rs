@@ -17,6 +17,7 @@
 //! ```
 
 mod app;
+mod bench;
 mod error;
 pub mod light;
 mod scene;
