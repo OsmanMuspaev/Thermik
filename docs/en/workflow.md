@@ -185,6 +185,12 @@ git push origin main --follow-tags
 Then create the GitHub release from the tag. The release notes are the list of `feat` and `fix`
 commits since the previous tag, edited by hand into something a user can read.
 
+**Before the first release**, `main` has no merge commits and simply points at an older commit on
+`dev`'s line. That is expected, not a violation: the model describes how commits *enter* `main`,
+not what the graph looks like while nothing has been released. After the first `--no-ff` merge,
+`main` stops being an ancestor of `dev` and every release adds one merge commit that groups
+everything shipped in it.
+
 ### Versioning
 
 Semantic versioning. While the version is `0.x`:
