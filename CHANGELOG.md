@@ -8,11 +8,40 @@ A release is cut by merging `dev` into `main` with a merge commit and tagging it
 [workflow](docs/en/workflow.md#releases). Entries are written by hand from the `feat` and `fix`
 commits since the previous tag, in terms of what a user can see — not in terms of tasks done.
 
-**Current milestone:** M3 — Light and materials. See [roadmap](docs/en/roadmap.md).
+**Current milestone:** M4 — Upscaler-ready. See [roadmap](docs/en/roadmap.md).
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- Materials are metallic-roughness PBR: a metal tints its highlight with its base colour and loses
+  the diffuse response, while roughness decides how wide that highlight is, driven by the base
+  colour and the packed metallic-roughness texture of a glTF file. Each texture is read in the
+  colour space it is meant for, so a roughness map is not gamma-corrected as if it were a
+  photograph.
+- A sun and up to eight point lights, each one a scene entity made by `light::sun()` or
+  `light::point()`. Point lights fall off with the inverse square and end smoothly at their radius
+  instead of stopping at a visible sphere; a hemisphere ambient term keeps the unlit side of an
+  object from going black.
+- The sun casts a shadow from a 2048×2048 map fitted to the scene, softened by a 3×3 filter.
+  Surfaces outside the map are lit rather than dark, so nothing turns black at the edge of the
+  scene.
+- ACES tone mapping with a fixed exposure, so a bright light rolls off to white instead of clipping
+  to a flat patch, and a small dither that keeps the sky-facing gradients free of bands.
+- `.at()`, `.scale()` and `.rotate_y()` on models and the camera, so a scene is composed by placing
+  objects where they belong instead of by editing transforms by hand.
+- `cargo run --example many_lights`: a floor, a metal sphere, a plastic cube and a glossy torus
+  under one sun and three coloured point lights. `THERMIK_BENCH=1` prints the frame-time summary on
+  exit; the recorded numbers are in [metrics](docs/en/metrics.md).
+
+### Changed
+
+- `load_model` is still ten lines. A scene that declares no light is lit by a default sun, so the
+  short example did not grow a lighting section.
+- The renderer requires an sRGB surface format. An adapter that offers none stops the run with a
+  clear error rather than drawing a washed-out or double-corrected picture.
+
+M3 — Light and materials is closed.
 
 ## [0.2.0] - 2026-12-02
 

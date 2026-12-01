@@ -6,8 +6,10 @@ A 2D/3D game engine written in Rust. macOS first, other platforms later. A small
 sensible defaults, and every claim about performance backed by a measurement.
 
 > **Status: pre-alpha.** The engine loads a glTF model and draws it through a public API in ten
-> lines: a window, a model, a camera, an orbit camera on the mouse, and a model that turns. Scene,
-> assets and renderer are separate crates. See the [roadmap](docs/en/roadmap.md).
+> lines: a window, a model, a camera, an orbit camera on the mouse, and a model that turns. The
+> scene is lit by a sun with a shadow map and by point lights, and materials are
+> metallic-roughness PBR. Scene, assets and renderer are separate crates. See the
+> [roadmap](docs/en/roadmap.md).
 
 ## What it aims to be
 
@@ -79,6 +81,17 @@ fn main() -> thermik::Result<()> {
 
 `cargo run --example cube` stays as the low-level check of the platform and the renderer: it
 draws a cube without the public API.
+
+A second example shows the lighting path:
+
+```bash
+cargo run --example many_lights
+```
+
+A floor, a metal sphere, a plastic cube and a glossy torus stand under one sun, which casts a
+shadow, and three coloured point lights, each one visibly lighting the surface nearest to it.
+Setting `THERMIK_BENCH=1` prints the frame-time summary when the window closes; the recorded
+numbers are in [metrics](docs/en/metrics.md).
 
 Set `THERMIK_FRAMES` to close the window by itself after that many frames, which is how a
 milestone is checked without a person watching it:
