@@ -92,13 +92,16 @@ takes an evening to read. Both are normal for a first renderer.
 **Goal:** a model from a glTF file appears on screen through the public API, in about fifteen
 lines of user code. This is where the API is designed, and where the M1 prototype gets rewritten.
 
-- [ ] Split the code into the crates from [architecture](architecture.md), dependency rule enforced
-- [ ] Decide the ECS: own or an existing crate; record it in [risks](risks.md#open-questions)
-- [ ] Scene with transforms, hierarchy and draw layers, designed so 2D over 3D fits later
-- [ ] Asset loading with a cache, and a "file not found" error that names the path it searched
-- [ ] glTF import: meshes, materials, textures
-- [ ] Public `App`, `Scene`, `model()`, `camera()`, `light::sun()` and the prelude
-- [ ] Example `load_model`, with its line count recorded in [metrics](metrics.md)
+- [x] Split the code into the crates from [architecture](architecture.md), dependency rule enforced
+- [x] Decide the ECS: own or an existing crate; record it in [risks](risks.md#open-questions)
+- [x] Scene with transforms, hierarchy and draw layers, designed so 2D over 3D fits later
+- [x] Asset loading with a cache, and a "file not found" error that names the path it searched
+- [x] glTF import: meshes, materials, textures
+- [x] Public `App`, `Scene`, `model()`, `camera()` and the prelude
+- [x] Example `load_model`, with its line count recorded in [metrics](metrics.md)
+
+`light::sun()` moved to M3: M2 has no lighting system, and a call that changes nothing on screen
+would be worse than no call at all. The entry is in the M3 list.
 
 **Exit criteria:** the example renders a glTF model in no more than 15 lines; the "Simplicity"
 row in [metrics](metrics.md) has a real number instead of a target.
@@ -114,6 +117,7 @@ implementation, it is not a trait yet.
 
 - [ ] PBR metallic-roughness material, read from glTF
 - [ ] Directional light with configurable direction and colour
+- [ ] Public `light::sun()`, wired to the directional light and its prelude entry
 - [ ] Point lights with distance attenuation
 - [ ] Shadow map for the directional light, one cascade
 - [ ] Tone mapping and gamma-correct output

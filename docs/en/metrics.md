@@ -44,13 +44,15 @@ Where a number is stored, it goes next to the benchmark that produced it, so it 
 
 | What | Result | Machine | Build | Method |
 | --- | --- | --- | --- | --- |
+| Simplicity — lines to a window with a rotating model | 10 non-empty, non-comment lines | Not machine-dependent | commit `e4f0ca7`, any build | `awk 'NF && $1 !~ /^\/\// {n++} END {print n}' crates/thermik/examples/load_model.rs`; blank lines and lines starting with `//` are excluded, and the same file is what `cargo run --example load_model` runs |
 | Startup — time to the first frame | 269 ms, median of 7 runs (252 to 692 ms) | Apple M5, integrated GPU, 24 GB, macOS 27.2.1 | `--release`, commit `8f9e183`, no feature flags | `THERMIK_FRAMES=1`; wall clock from process start to exit after the first presented frame; window 1280×720, focused |
 
 The spread is the cold start: the first run of a session takes about 700 ms, every later one about
 260 ms. The median is reported, as the protocol asks.
 
-The frame-rate rows stay empty on purpose: they need reference scenes, which arrive with M2 and
-M3. So does the size row — there is no empty application to measure until the public API exists.
+The frame-rate rows stay empty on purpose: they need the reference scenes and a benchmark harness,
+which arrive with M3 and later. The size row waits for the empty application that M10 defines;
+measuring an example binary would answer a different question.
 
 ## What is deliberately not measured
 

@@ -5,9 +5,9 @@
 A 2D/3D game engine written in Rust. macOS first, other platforms later. A small API with
 sensible defaults, and every claim about performance backed by a measurement.
 
-> **Status: pre-alpha.** The engine has its first frame: a window with a rotating cube, an orbit
-> camera and a depth buffer, and nothing more. The rest of the repository is still design
-> documentation. See the [roadmap](docs/en/roadmap.md).
+> **Status: pre-alpha.** The engine loads a glTF model and draws it through a public API in ten
+> lines: a window, a model, a camera, an orbit camera on the mouse, and a model that turns. Scene,
+> assets and renderer are separate crates. See the [roadmap](docs/en/roadmap.md).
 
 ## What it aims to be
 
@@ -49,21 +49,42 @@ top, and the two trees mirror each other file by file.
 
 ## Building
 
-The first milestone is a prototype, not an engine API yet, so the way to run it is an example:
+The public API is the way to run a model:
 
 ```bash
-cargo run --example cube
+cargo run --example load_model
 ```
 
-A 1280×720 window titled `Thermik` opens with a cube turning on a dark background. Drag with the
-left mouse button to orbit the camera, scroll to move it closer or further, use the arrow keys to
-turn it without the mouse, and press `Escape` to close the window.
+A 1280×720 window titled `Load model` opens with the test model — a textured cube and a plain
+panel under one root — turning on a dark background. Drag with the left mouse button to orbit the
+camera, scroll to move it closer or further, use the arrow keys to turn it without the mouse, and
+press `Escape` to close the window.
 
-Set `THERMIK_FRAMES` to close the window by itself after that many frames, which is how the
+The whole program is ten non-empty lines without comments, and the count is measured in
+[metrics](docs/en/metrics.md):
+
+```rust
+use thermik::prelude::*;
+
+fn main() -> thermik::Result<()> {
+    App::new()
+        .window("Load model", 1280, 720)
+        .scene(|scene| {
+            scene.add(model("cube.glb").spin(0.6));
+            scene.add(camera().at(0.0, 2.0, 5.0));
+        })
+        .run()
+}
+```
+
+`cargo run --example cube` stays as the low-level check of the platform and the renderer: it
+draws a cube without the public API.
+
+Set `THERMIK_FRAMES` to close the window by itself after that many frames, which is how a
 milestone is checked without a person watching it:
 
 ```bash
-THERMIK_FRAMES=120 cargo run --example cube
+THERMIK_FRAMES=120 cargo run --example load_model
 ```
 
 ## Contributing

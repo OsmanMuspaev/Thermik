@@ -33,10 +33,11 @@ Dependencies point **downwards only**. The rule that matters most in practice:
 - Only `thermik-render` and `thermik-platform` know that `wgpu` exists.
 - Only `thermik` (the facade) depends on everything, and it is the only crate a user names.
 
-While the M1 prototype is the only code there is, `thermik-render` also depends on
-`thermik-platform`: a surface has to be created from a window handle, and the prototype has no
-other way to reach one. The dependency disappears with the prototype, when the renderer reads an
-extracted scene instead of the window.
+`thermik-render` does not depend on `thermik-platform`: it accepts any window handle, keeps no
+knowledge of the windowing library, and draws a frame that the caller extracted from the scene.
+`thermik-assets` fills the CPU-side data contract defined in `thermik-core` (`MeshData`,
+`TextureData`, `MaterialData`), which keeps the loader and the renderer independent of each other
+and lets both be tested without the other.
 
 A violation of this rule is a review blocker, not a style preference. It is what keeps the
 engine portable to the platforms that are out of scope for v1.
@@ -116,7 +117,7 @@ memory or reason about the frame.
 | Window and input | `winit` | |
 | Math | `glam` | Chosen: rapier exposes glam types, so the scene and the physics world share one vector type |
 | Model loading | glTF (`gltf` crate) | Primary format |
-| Scene | ECS (own or existing) | Decide at the start of stage 3 |
+| Scene | Own minimal ECS | No archetypes or parallelism; see [risks](risks.md#open-questions), question 3 |
 | Physics | `rapier3d` | Use it, do not write one; `rapier2d` arrives when 2D needs it |
 | Benchmarks | `criterion`, plus a custom frame-time loop | Criterion's statistics assume a repeated pure call; a frame has a GPU, a present and a clock |
 | Audio | `kira` or `rodio` | Decide during implementation |
@@ -128,7 +129,7 @@ section, not this table, answers "which version".
 
 ## Pinned versions
 
-Checked on 2026-12-01 by building the workspace, by `cargo tree -d` for duplicates and by the
+Checked on 2026-12-02 by building the workspace, by `cargo tree -d` for duplicates and by the
 probe in `crates/thermik-render/examples/probe.rs`. This table is the single source of truth about
 versions: a bump updates it in the same pull request.
 
@@ -141,6 +142,7 @@ versions: a bump updates it in the same pull request.
 | `gltf` | 1.4.1 | |
 | `glam` | 0.33.12 | Not the newest, see below |
 | `bytemuck` | 1.25.2 | Derives `Pod` for vertex and uniform data, which `wgpu` requires to upload them |
+| `pollster` | 1.0.3 | Blocks on `wgpu`'s asynchronous adapter and device request inside the synchronous window callback |
 
 Two things explain why these numbers are not simply "the latest":
 
