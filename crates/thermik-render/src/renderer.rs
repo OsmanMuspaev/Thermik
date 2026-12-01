@@ -1,0 +1,269 @@
+//! Device, surface and the frame that fills it.
+
+use std::fmt;
+use std::sync::Arc;
+
+use thermik_platform::Window;
+
+/// Why the renderer could not be created.
+#[derive(Debug)]
+pub enum RendererError {
+    /// The window could not be used as a drawing target.
+    Surface(wgpu::CreateSurfaceError),
+    /// No graphics adapter accepted the surface.
+    Adapter(wgpu::RequestAdapterError),
+    /// The adapter refused to hand out a device.
+    Device(wgpu::RequestDeviceError),
+    /// The surface reports no supported format, which means it is not usable at all.
+    NoFormat,
+}
+
+impl fmt::Display for RendererError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Surface(error) => write!(
+                formatter,
+                "the window could not be turned into a drawing surface: {error}.\n\
+                 What to do: check that the window was created on the main thread."
+            ),
+            Self::Adapter(error) => write!(
+                formatter,
+                "no graphics adapter can draw into this window: {error}.\n\
+                 What to do: check that the machine has a Metal-capable GPU and that no other \
+                 process has taken it over."
+            ),
+            Self::Device(error) => write!(
+                formatter,
+                "the graphics adapter refused to create a device: {error}.\n\
+                 What to do: restart the application; if it keeps failing, the adapter is out of \
+                 memory or has been reset by the driver."
+            ),
+            Self::NoFormat => write!(
+                formatter,
+                "the surface supports no texture format, so nothing can be drawn into it.\n\
+                 What to do: report this with the adapter name printed by the probe example."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RendererError {}
+
+/// Why a frame could not be drawn.
+#[derive(Debug)]
+pub enum RenderError {
+    /// The surface was lost again right after it had been recreated.
+    Surface(wgpu::CreateSurfaceError),
+    /// The surface rejected the frame and reported a validation error.
+    Validation,
+}
+
+impl fmt::Display for RenderError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Surface(error) => write!(
+                formatter,
+                "the drawing surface was lost and could not be recreated: {error}.\n\
+                 What to do: restart the application."
+            ),
+            Self::Validation => write!(
+                formatter,
+                "the surface rejected a frame because of a validation error.\n\
+                 What to do: read the validation message printed above it; it names the resource \
+                 at fault."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RenderError {}
+
+/// The background the frame starts from.
+const CLEAR_COLOR: wgpu::Color = wgpu::Color {
+    r: 0.02,
+    g: 0.03,
+    b: 0.05,
+    a: 1.0,
+};
+
+/// Owns the graphics device and the surface, and draws one frame at a time.
+pub struct Renderer {
+    instance: wgpu::Instance,
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+}
+
+impl Renderer {
+    /// Creates the device and the surface for `window`.
+    ///
+    /// The renderer keeps a shared handle to the window, because the surface must outlive the
+    /// frame it was configured for.
+    pub async fn new(window: Arc<Window>) -> Result<Self, RendererError> {
+        // Metal, Vulkan and D3D12 read the display handle from the window at surface creation, so
+        // the instance does not need one up front.
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let surface = instance
+            .create_surface(window.clone())
+            .map_err(RendererError::Surface)?;
+
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            })
+            .await
+            .map_err(RendererError::Adapter)?;
+
+        // The prototype asks for nothing beyond what a device has by default; a feature is
+        // requested when a pass needs it, not in advance.
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("thermik"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: wgpu::MemoryHints::default(),
+                trace: wgpu::Trace::Off,
+            })
+            .await
+            .map_err(RendererError::Device)?;
+
+        let (width, height) = window.size();
+        let capabilities = surface.get_capabilities(&adapter);
+
+        // An sRGB format makes the shader's linear colours land on screen unchanged.
+        let format = capabilities
+            .formats
+            .iter()
+            .copied()
+            .find(wgpu::TextureFormat::is_srgb)
+            .or_else(|| capabilities.formats.first().copied())
+            .ok_or(RendererError::NoFormat)?;
+
+        let alpha_mode = capabilities
+            .alpha_modes
+            .first()
+            .copied()
+            .unwrap_or(wgpu::CompositeAlphaMode::Auto);
+
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: width.max(1),
+            height: height.max(1),
+            // Fifo never tears and is the only mode every backend is required to support.
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode,
+            view_formats: Vec::new(),
+        };
+
+        surface.configure(&device, &config);
+
+        Ok(Self {
+            instance,
+            window,
+            surface,
+            device,
+            queue,
+            config,
+        })
+    }
+
+    /// Size of the drawing area in physical pixels.
+    pub fn size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// Width divided by height, as the projection matrix wants it.
+    pub fn aspect(&self) -> f32 {
+        self.config.width as f32 / self.config.height as f32
+    }
+
+    /// Rebuilds the surface for a new window size.
+    ///
+    /// A zero size means the window is minimised: the surface cannot be configured with it, and
+    /// the next frame is skipped until it comes back.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.configure();
+    }
+
+    /// Draws and presents one frame.
+    pub fn render(&mut self) -> Result<(), RenderError> {
+        if self.config.width == 0 || self.config.height == 0 {
+            return Ok(());
+        }
+
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.configure();
+                return Ok(());
+            }
+            // Nothing to show: the frame is dropped rather than drawn into a hidden surface.
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                // macOS drops the drawable when the display or its resolution changes; a fresh
+                // surface on the same window is enough to recover.
+                self.surface = self
+                    .instance
+                    .create_surface(self.window.clone())
+                    .map_err(RenderError::Surface)?;
+                self.configure();
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Validation => return Err(RenderError::Validation),
+        };
+
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("thermik frame"),
+            });
+
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("thermik main pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+
+        self.queue.submit(Some(encoder.finish()));
+        self.queue.present(frame);
+        Ok(())
+    }
+
+    fn configure(&self) {
+        self.surface.configure(&self.device, &self.config);
+    }
+}
