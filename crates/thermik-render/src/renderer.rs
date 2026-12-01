@@ -3,10 +3,11 @@
 use std::fmt;
 use std::sync::Arc;
 
-use glam::{Mat4, Vec3};
+use glam::Mat4;
 use thermik_platform::Window;
 use wgpu::util::DeviceExt;
 
+use crate::camera::OrbitCamera;
 use crate::mesh::{self, Vertex};
 use crate::uniforms::Uniforms;
 
@@ -289,7 +290,6 @@ impl Renderer {
             depth,
         };
 
-        renderer.write_uniforms();
         Ok(renderer)
     }
 
@@ -315,11 +315,15 @@ impl Renderer {
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
         self.depth = DepthTarget::new(&self.device, width, height);
-        self.write_uniforms();
     }
 
-    /// Draws and presents one frame.
-    pub fn render(&mut self) -> Result<(), RenderError> {
+    /// Draws and presents one frame with `model` placed as the camera sees it.
+    pub fn render(&mut self, camera: &OrbitCamera, model: Mat4) -> Result<(), RenderError> {
+        self.upload(&Uniforms {
+            view_projection: camera.view_projection(self.aspect()).to_cols_array_2d(),
+            model: model.to_cols_array_2d(),
+        });
+
         if self.config.width == 0 || self.config.height == 0 {
             return Ok(());
         }
@@ -396,30 +400,9 @@ impl Renderer {
     }
 
     /// Uploads the matrices the shader reads.
-    ///
-    /// The camera is still fixed: it moves to the caller with the orbit control in the next
-    /// step, which is why this takes no arguments yet.
-    fn write_uniforms(&self) {
-        // The DirectX depth range, 0 to 1, is the one wgpu expects; the OpenGL range would put
-        // half the cube behind the near plane.
-        let projection = glam::camera::rh::proj::directx::perspective(
-            45f32.to_radians(),
-            self.aspect(),
-            0.1,
-            100.0,
-        );
-        let view =
-            glam::camera::rh::view::look_at_mat4(Vec3::new(2.4, 1.8, 2.8), Vec3::ZERO, Vec3::Y);
-        // Turned off the axes, otherwise a cube seen head-on is a square.
-        let model = Mat4::from_rotation_x(0.45) * Mat4::from_rotation_y(0.65);
-
-        let uniforms = Uniforms {
-            view_projection: (projection * view).to_cols_array_2d(),
-            model: model.to_cols_array_2d(),
-        };
-
+    fn upload(&self, uniforms: &Uniforms) {
         self.queue
-            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(uniforms));
     }
 }
 
