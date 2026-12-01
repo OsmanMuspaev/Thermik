@@ -61,6 +61,11 @@ On GitHub the same result comes from **squash and merge**: one commit on `dev`, 
 from the pull request title. Squash is the default; rebase-and-merge is acceptable; **merge
 commits are not allowed on `dev`**.
 
+**Before the remote exists**, the loop is the same without the pull and push: create the branch,
+commit, rebase onto `dev` if it moved, merge with `--ff-only`, delete the branch. The branch is
+not optional just because nobody is watching — it is what makes a change separable and
+revertable. Never commit directly to `dev`.
+
 ### Why `dev` is linear
 
 - `git bisect` finds the commit that broke something instead of a merge that contains twenty
@@ -165,6 +170,10 @@ format.
 - **Self-review before requesting review.** Read your own diff; most problems are visible there.
 - **No merge commits from `dev` into the branch.** Rebase instead.
 
+The one exception to squash is the release pull request (`dev` → `main`): it must be merged with
+a **merge commit**. Squashing it would flatten `main` into a copy of `dev` and destroy the
+release boundaries the branch exists for.
+
 ## Releases
 
 `main` holds released states. It is the only branch with merge commits, and that is deliberate:
@@ -184,6 +193,12 @@ git push origin main --follow-tags
 
 Then create the GitHub release from the tag. The release notes are the list of `feat` and `fix`
 commits since the previous tag, edited by hand into something a user can read.
+
+**Before the first release**, `main` has no merge commits and simply points at an older commit on
+`dev`'s line. That is expected, not a violation: the model describes how commits *enter* `main`,
+not what the graph looks like while nothing has been released. After the first `--no-ff` merge,
+`main` stops being an ancestor of `dev` and every release adds one merge commit that groups
+everything shipped in it.
 
 ### Versioning
 

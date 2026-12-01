@@ -28,6 +28,23 @@ Read two documents, in this order:
   request. Documentation exists in two languages; keep the pair in sync.
 - Measured. A performance claim points at a benchmark.
 
+## Contributions and rights
+
+The project is licensed under [PolyForm Small Business 1.0.0](LICENSE), and the maintainer also
+sells commercial licenses to companies above the threshold. That only works if the rights to all
+code in the repository belong to the maintainer.
+
+By submitting a pull request you confirm that:
+
+1. You wrote the contribution, or have the right to submit it, and it does not copy code from a
+   project whose license forbids this.
+2. You grant the maintainer a perpetual, worldwide, non-exclusive, royalty-free, irrevocable
+   license to use, reproduce, modify, distribute and **relicense** your contribution under any
+   terms, including commercial licenses.
+3. You keep the copyright to your contribution; this is a license, not an assignment.
+
+If that is not acceptable to you, open an issue before writing code — do not send the patch.
+
 ## Commit and comment rules that get pull requests rejected
 
 - Comments that restate the code.

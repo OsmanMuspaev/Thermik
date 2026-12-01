@@ -11,6 +11,7 @@
 | MetalFX through `wgpu` turns out to be hard | Stage 8 slips | Fall back to FSR; research `wgpu-hal` early |
 | API changes in `wgpu` and other libraries | Constant rework | Pin versions, upgrade deliberately, keep the upgrade in its own pull request |
 | No uniqueness | The engine becomes a weak copy of existing ones | Prove the central feature with measurements on reference scenes |
+| The license is not OSI-approved | Some companies and developers refuse non-open-source licenses outright, whatever the terms | Publish a plain-language [licensing](licensing.md) page; if adoption stalls for this reason, reconsider the license before blaming the product |
 | Floating point and replay | Non-reproducibility between machines | Promise reproducibility on one machine only |
 | The scope is large for one person | Burnout, unfinished project | Small stages with a visible result; do not start the next before the current one is done |
 
@@ -29,9 +30,9 @@ affects, in the same pull request.
 | # | Question | Blocks | Status |
 | --- | --- | --- | --- |
 | 1 | Project name | Repository name, crate names, docs | **Answered: Thermik** |
-| 2 | License: open or closed, commercial terms | Publishing the repository, using dependencies with copyleft terms | Open |
+| 2 | License: open or closed, commercial terms | Publishing the repository, using dependencies with copyleft terms | **Answered: PolyForm Small Business 1.0.0.** Source-available, free below 100 people and 1M USD revenue, commercial license above. See [licensing](licensing.md) |
 | 3 | ECS: own implementation or an existing crate | Stage 3 | Open |
-| 4 | Math library: `glam` or `nalgebra` | Stage 2 | Open |
+| 4 | Math library: `glam` or `nalgebra` | Stage 2 | **Answered: `glam`.** Rapier exposes glam types through parry, so the scene and the physics world use one vector type and nothing has to be converted at that boundary; `nalgebra` would be a second algebra sitting next to the one rapier already carries. The cost: glam is built for graphics rather than general linear algebra, and it has no dynamically sized matrices. |
 | 5 | First scripting language: Lua or Python | Stage 11 | Open |
 | 6 | Reference engine for comparison (for example Bevy) | [Metrics](metrics.md) targets | Open |
 | 7 | Threshold values for metrics | Exit criteria of stages 7 and 8 | Open, after the first measurements |

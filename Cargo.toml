@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+# The crates are empty until the first milestone that gives them code, so the
+# dependencies pinned here are referenced by nothing yet. Drop this allow once
+# each crate uses what it declares.
+[workspace.lints.cargo]
+unused_dependencies = "allow"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "PolyForm-Small-Business-1.0.0"

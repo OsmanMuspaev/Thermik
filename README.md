@@ -5,8 +5,9 @@
 A 2D/3D game engine written in Rust. macOS first, other platforms later. A small API with
 sensible defaults, and every claim about performance backed by a measurement.
 
-> **Status: pre-alpha, design stage.** There is no engine code yet. The repository currently
-> holds the design documentation and the working conventions. See the [roadmap](docs/en/roadmap.md).
+> **Status: pre-alpha.** The engine has its first frame: a window with a rotating cube, an orbit
+> camera and a depth buffer, and nothing more. The rest of the repository is still design
+> documentation. See the [roadmap](docs/en/roadmap.md).
 
 ## What it aims to be
 
@@ -35,7 +36,7 @@ top, and the two trees mirror each other file by file.
 | [Public API](docs/en/api.md) | API goals and shape |
 | [Features](docs/en/features.md) | The differentiating features in detail |
 | [Rendering](docs/en/rendering.md) | Renderer design and upscaler preparation |
-| [Roadmap](docs/en/roadmap.md) | Development stages and their exit criteria |
+| [Roadmap](docs/en/roadmap.md) | Milestones, their task lists and exit criteria |
 | [Metrics](docs/en/metrics.md) | How success is measured |
 | [Workflow](docs/en/workflow.md) | Branches, commits, pull requests, releases, CI |
 | [Code style](docs/en/style.md) | Formatting, naming, comments |
@@ -48,8 +49,22 @@ top, and the two trees mirror each other file by file.
 
 ## Building
 
-Not available yet. The first buildable milestone is stage 1 of the [roadmap](docs/en/roadmap.md):
-a window with a coloured triangle.
+The first milestone is a prototype, not an engine API yet, so the way to run it is an example:
+
+```bash
+cargo run --example cube
+```
+
+A 1280×720 window titled `Thermik` opens with a cube turning on a dark background. Drag with the
+left mouse button to orbit the camera, scroll to move it closer or further, use the arrow keys to
+turn it without the mouse, and press `Escape` to close the window.
+
+Set `THERMIK_FRAMES` to close the window by itself after that many frames, which is how the
+milestone is checked without a person watching it:
+
+```bash
+THERMIK_FRAMES=120 cargo run --example cube
+```
 
 ## Contributing
 
@@ -59,5 +74,10 @@ merges.
 
 ## License
 
-Not chosen yet. See [open questions](docs/en/risks.md#open-questions). Until a license file
-exists, the code is not licensed for reuse.
+[PolyForm Small Business 1.0.0](LICENSE). Free to use, including in commercial games, as long as
+your company has fewer than 100 people and less than 1,000,000 USD revenue in the prior tax year.
+Above that threshold a commercial license is required. No royalties and no revenue reporting at
+any level.
+
+This is not an OSI open source license: the code is source-available. The plain-language version
+is in [Licensing](docs/en/licensing.md).

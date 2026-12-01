@@ -12,7 +12,7 @@ guessed in advance.
 | Effect of automation | Frame rate with automation and without it, same scene | Difference recorded and reproducible |
 | Frame stability | Share of frames longer than the target frame time | Set after measurement |
 | Size | Size of an empty application | Set after the first build |
-| Startup | Time to the first frame | Set after the first build |
+| Startup | Time to the first frame | Baseline recorded below |
 | Errors | Coverage of the clear-error list by tests | 100% of the list in [features](features.md#clear-errors-and-hints) |
 
 ## Reference scenes
@@ -39,6 +39,18 @@ Numbers are only comparable when they are taken the same way. Every recorded mea
    alone hides stutter.
 
 Where a number is stored, it goes next to the benchmark that produced it, so it can be re-run.
+
+## Recorded measurements
+
+| What | Result | Machine | Build | Method |
+| --- | --- | --- | --- | --- |
+| Startup — time to the first frame | 269 ms, median of 7 runs (252 to 692 ms) | Apple M5, integrated GPU, 24 GB, macOS 27.2.1 | `--release`, commit `8f9e183`, no feature flags | `THERMIK_FRAMES=1`; wall clock from process start to exit after the first presented frame; window 1280×720, focused |
+
+The spread is the cold start: the first run of a session takes about 700 ms, every later one about
+260 ms. The median is reported, as the protocol asks.
+
+The frame-rate rows stay empty on purpose: they need reference scenes, which arrive with M2 and
+M3. So does the size row — there is no empty application to measure until the public API exists.
 
 ## What is deliberately not measured
 
