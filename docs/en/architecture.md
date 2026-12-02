@@ -87,11 +87,15 @@ One frame, in order:
 2. **Fixed update** — simulation steps with a fixed time step (required later by replay and by
    physics stability).
 3. **Variable update** — game logic, animation, anything that may run once per frame.
-4. **Extract** — the scene is read into data the renderer can consume without touching the ECS.
+4. **Extract** — the scene is read into data the renderer can consume without touching the ECS,
+   then automation decides what to draw: frustum culling, LOD, grouping into instance batches and
+   a possible quality step from the measured median frame time.
 5. **Render graph** — passes execute in dependency order: shadow, scene into linear HDR, motion
-   vectors, upscale, tone map. A debug view replaces the final pass; UI arrives with a later
+   vectors, upscale, tone map. Geometry passes iterate the batches from step 4, so every instance
+   keeps its own history. A debug view replaces the final pass; UI arrives with a later
    milestone.
-6. **Present** — the swapchain image is presented, timing samples are collected.
+6. **Present** — the swapchain image is presented, timing samples are collected. A quality step
+   decided here is applied to the next frame, never in the middle of the current one.
 
 Steps 2 and 3 are separate on purpose. Merging them is the usual cause of physics that behaves
 differently at different frame rates, and it cannot be fixed later without breaking replays.
@@ -115,6 +119,28 @@ every transient target has one writer, and a violation stops the frame with an e
 pass and the resource. Transient textures are pooled by size, format and usage and reused across
 frames; only the surface and the shadow map are imported from outside the graph. The upscaler
 goes between the scene and the tone map, so M7 changes one pass instead of the scene pass.
+
+## Automatic tuning boundary
+
+`thermik-auto` is a pure crate: it takes measurements and extracted draw data and returns
+decisions. It has no `wgpu`, window or ECS dependency and does not depend on `thermik-diag`.
+`thermik-diag` stores and formats the decision log but has no GPU dependency either. The facade
+is the only place that knows both: it turns auto decisions into log entries and applies them to
+the renderer and the frame plan.
+
+- Culling uses six planes from the unjittered view-projection and world-space AABBs already
+  stored in `MeshData`. A rejected object never reaches a batch, the shadow pass or the motion
+  pass.
+- LOD uses screen coverage from the real projection, with hysteresis and a per-object
+  `auto_lod(false)` override.
+- Instancing groups by mesh, material and layer. The renderer receives contiguous batches and an
+  instance buffer; entity ids remain the keys of the previous-model history, so shadows and
+  motion vectors stay per instance.
+- Adaptive quality steps render scale and shadow budget. `THERMIK_SCALE` locks the scale and
+  `manual()` removes every decision, including culling, LOD, instancing and shadow resizing.
+
+Nothing is global: two `App` instances own separate controllers, logs, histories and pooled
+targets.
 
 ## Technology stack
 

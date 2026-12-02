@@ -9,8 +9,10 @@ sensible defaults, and every claim about performance backed by a measurement.
 > lines: a window, a model, a camera, an orbit camera on the mouse, and a model that turns. The
 > scene is lit by a sun with a shadow map and by point lights, and materials are
 > metallic-roughness PBR. The renderer is upscaler-ready: it shades into linear HDR, writes motion
-> vectors, jitters the projection and can render at a reduced scale. Scene, assets and renderer are
-> separate crates. See the [roadmap](docs/en/roadmap.md).
+> vectors, jitters the projection and can render at a reduced scale. Since v0.6.0 the engine also
+> instances, culls, selects LOD and tunes resolution and shadows on its own, explaining every
+> decision in the F3 panel. Scene, assets and renderer are separate crates. See the
+> [roadmap](docs/en/roadmap.md).
 
 ## What it aims to be
 
@@ -94,6 +96,19 @@ shadow, and three coloured point lights, each one visibly lighting the surface n
 Setting `THERMIK_BENCH=1` prints the frame-time summary when the window closes; the recorded
 numbers are in [metrics](docs/en/metrics.md).
 
+A third example is the automatic-tuning reference scene:
+
+```bash
+cargo run --example auto_tuning
+THERMIK_MANUAL=1 cargo run --example auto_tuning
+```
+
+It draws 3000 identical toruses, some behind the camera and some far away, with a floor and a sun.
+The first command lets the engine instance, cull and simplify them; `THERMIK_MANUAL=1` turns every
+automatic decision off, including adaptive resolution and the shadow budget. Set
+`THERMIK_OBJECT_COUNT` to change the load. The on/off numbers for this scene are in
+[metrics](docs/en/metrics.md#recorded-measurements).
+
 Set `THERMIK_FRAMES` to close the window by itself after that many frames, which is how a
 milestone is checked without a person watching it:
 
@@ -107,8 +122,9 @@ Two more environment variables change what the renderer produces:
 
 | Variable | Value | Effect |
 | --- | --- | --- |
-| `THERMIK_SCALE` | `1.0` (default), `0.67` | Render the scene at that fraction of the window and upscale with a bilinear filter. Depth and motion vectors follow the reduced size; the shadow map stays 2048. |
+| `THERMIK_SCALE` | `1.0` (default), `0.67` | Render the scene at that fraction of the window and upscale with a bilinear filter. Depth and motion vectors follow the reduced size. Setting it is a manual fix: automatic quality will not change the scale, though it still manages the shadow budget. |
 | `THERMIK_DEBUG` | `motion`, `depth` | Replace the final image with the motion vectors (direction in red and green, zero grey) or with linearized depth (near white, far black). |
+| `THERMIK_MANUAL` | `1` | In `auto_tuning`, call `.manual()` and disable every automatic decision. The engine itself does not read this variable. |
 
 ```bash
 THERMIK_SCALE=0.67 cargo run --example many_lights
@@ -130,9 +146,11 @@ the pass on the CPU. The two are never mixed into one column. On this machine th
 `TIMESTAMP_QUERY` but not the encoder feature needed to write it, so the panel honestly shows
 `cpu encode`; the evidence and the reasoning are in [rendering](docs/en/rendering.md#gpu-timing-on-macos).
 
-Under the timings are draw calls, objects, triangles, point lights, the render scale and sizes, the
-automation state `off - M6 not in this build`, and advice derived from the measured numbers. The
-panel is a pass of the graph, not a branch in the scene shader. For an A/B run,
+Under the timings are draw calls, objects, triangles, point lights, the render scale and shadow
+budget, the automation mode and target FPS, culling/instancing/LOD counters and the last
+decisions. Each decision names its frame, feature, reason and before/after state. With
+`manual()` the log is empty. The panel is a pass of the graph, not a branch in the scene shader.
+For an A/B run,
 `THERMIK_OVERLAY=1` starts with it open; its measured overhead is in
 [metrics](docs/en/metrics.md#recorded-measurements).
 

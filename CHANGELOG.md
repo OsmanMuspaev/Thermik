@@ -8,11 +8,45 @@ A release is cut by merging `dev` into `main` with a merge commit and tagging it
 [workflow](docs/en/workflow.md#releases). Entries are written by hand from the `feat` and `fix`
 commits since the previous tag, in terms of what a user can see — not in terms of tasks done.
 
-**Current milestone:** M6 — Automatic tuning. See [roadmap](docs/en/roadmap.md).
+**Current milestone:** M7 — Upscaler. See [roadmap](docs/en/roadmap.md).
 
 ## [Unreleased]
 
-Nothing yet.
+The automatic-tuning milestone is closed in 0.6.0; no further user-visible change is recorded yet.
+
+## [0.6.0] - 2026-12-02
+
+### Added
+
+- Automatic tuning is on by default. The engine groups identical meshes into instance draws while
+  keeping shadows and motion vectors per instance, culls objects outside the camera frustum,
+  switches distant meshes to generated coarse geometry and steps render scale and shadow budget
+  against `App::target_fps(fps)`, which defaults to 60 fps.
+- Every automatic action is visible in the F3 panel with its frame, feature, plain-language reason
+  and before/after state. Culling, instancing and LOD are aggregated once per frame. The log
+  belongs to the application, so two apps in one process do not share decisions.
+- `App::manual()` turns off instancing, culling, LOD, adaptive resolution and the shadow budget,
+  returns the shadow map to 2048 and leaves the decision log empty. `ModelSpec::auto_lod(false)`
+  keeps one model at full detail. Setting `THERMIK_SCALE` fixes the render scale while leaving the
+  shadow budget automatic.
+- The `auto_tuning` example draws 3000 repeated objects with some behind the camera and some far
+  away. `THERMIK_MANUAL=1` runs the same scene with every automatic decision off.
+- `thermik-auto` holds the pure controller, frustum, instancing and LOD logic with no GPU, window
+  or ECS dependency.
+
+### Changed
+
+- Cell shading draws batches through an instance buffer. Material factors are per batch; model,
+  normal matrix and previous model are per instance, and the entity id remains the history key.
+- The directional shadow map now uses a managed budget of 2048, 1024 or 512 instead of a fixed
+  2048. Transient targets are reused across the discrete scale changes.
+- The overlay shows automation mode, target FPS, scale, shadow budget, instancing/culling/LOD
+  counters and recent decisions instead of the old `M6 not in this build` line. Advice now asks
+  for automation to be enabled only when it is actually off.
+- The on/off benchmark on the 3000-object reference scene records a 16.65 ms median with
+  automation and 48.13 ms without it, over three runs per state with presented counts. The first
+  attempt at 600 objects showed no difference and was replaced by a heavier scene rather than
+  reported as a gain. See [metrics](docs/en/metrics.md#recorded-measurements).
 
 ## [0.5.2] - 2026-12-02
 
