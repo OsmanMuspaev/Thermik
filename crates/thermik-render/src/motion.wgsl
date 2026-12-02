@@ -22,6 +22,7 @@ struct PointUniform {
 
 struct FrameUniforms {
     view_projection: mat4x4<f32>,
+    motion_view_projection: mat4x4<f32>,
     previous_view_projection: mat4x4<f32>,
     light_view_projection: mat4x4<f32>,
     camera_position: vec4<f32>,
@@ -64,7 +65,7 @@ fn vs_motion(input: VertexInput) -> VertexOutput {
     let world = object.model * vec4<f32>(input.position, 1.0);
     let previous = object.previous_model * vec4<f32>(input.position, 1.0);
     var output: VertexOutput;
-    output.clip_position = frame.view_projection * world;
+    output.clip_position = frame.motion_view_projection * world;
     output.world_position = world.xyz;
     output.previous_world_position = previous.xyz;
     return output;
@@ -74,7 +75,7 @@ fn vs_motion(input: VertexInput) -> VertexOutput {
 fn fs_motion(input: VertexOutput) -> @location(0) vec2<f32> {
     // Projecting the interpolated world position per fragment, rather than interpolating the
     // vertex clip positions, keeps the vector correct across a rotating object.
-    let current = frame.view_projection * vec4<f32>(input.world_position, 1.0);
+    let current = frame.motion_view_projection * vec4<f32>(input.world_position, 1.0);
     let previous = frame.previous_view_projection * vec4<f32>(input.previous_world_position, 1.0);
     // A point behind either camera has no screen position; the upscaler resolves those pixels
     // from depth, so a zero is the honest value here.

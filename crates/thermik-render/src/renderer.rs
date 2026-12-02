@@ -9,7 +9,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat3, Mat4, Vec3};
+use glam::{Mat3, Mat4, Vec2, Vec3};
 use thermik_core::{MaterialData, MaterialId, MeshData, MeshId, TextureData, Vertex};
 use wgpu::rwh::{HasDisplayHandle, HasWindowHandle};
 use wgpu::util::DeviceExt;
@@ -17,6 +17,7 @@ use wgpu::util::DeviceExt;
 use crate::graph::{
     GraphError, PassDesc, PassKind, RenderGraph, ResourceId, TextureDesc, TransientPool,
 };
+use crate::jitter::{self, JITTER_SAMPLES};
 use crate::texture;
 
 /// The shader that shades geometry and fills the shadow map.
@@ -314,6 +315,8 @@ pub struct Renderer {
     frame_index: u64,
     /// The view-projection of the last drawn frame, before jitter.
     previous_view_projection: Option<Mat4>,
+    /// Which Halton sample the scene uses this frame.
+    jitter_index: u32,
 }
 
 impl Renderer {
@@ -646,6 +649,7 @@ impl Renderer {
             history: HashMap::new(),
             frame_index: 0,
             previous_view_projection: None,
+            jitter_index: 0,
         })
     }
 
@@ -785,17 +789,21 @@ impl Renderer {
             .sun
             .map(|sun| fit_light_space(scene_bounds(&order, &self.meshes), sun.direction));
 
+        // The scene draws through the jittered matrix; motion reprojects through the plain one,
+        // so the sub-pixel shift can never be mistaken for movement.
+        let size = Vec2::new(self.config.width as f32, self.config.height as f32);
+        let projection = jitter::projection(frame.view_projection, self.jitter_index, size);
         // An object seen for the first time, or one that skipped a frame, has no usable previous
         // transform: its previous state is its current one, which yields a zero vector.
-        let previous_view_projection = self
-            .previous_view_projection
-            .unwrap_or(frame.view_projection);
+        let previous_view_projection = self.previous_view_projection.unwrap_or(projection.motion);
         self.queue.write_buffer(
             &self.frame_buffer,
             0,
             bytemuck::bytes_of(&frame_uniforms(
                 frame,
                 light_space.as_ref(),
+                projection.scene,
+                projection.motion,
                 previous_view_projection,
             )),
         );
@@ -957,8 +965,9 @@ impl Renderer {
             self.history
                 .insert(item.id, (self.frame_index, item.transform));
         }
-        self.previous_view_projection = Some(frame.view_projection);
+        self.previous_view_projection = Some(projection.motion);
         self.frame_index += 1;
+        self.jitter_index = (self.jitter_index + 1) % JITTER_SAMPLES;
         Ok(())
     }
 
@@ -1357,6 +1366,7 @@ fn align_up(value: u32, alignment: u32) -> u32 {
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct FrameUniforms {
     view_projection: [[f32; 4]; 4],
+    motion_view_projection: [[f32; 4]; 4],
     previous_view_projection: [[f32; 4]; 4],
     light_view_projection: [[f32; 4]; 4],
     camera_position: [f32; 4],
@@ -1402,6 +1412,8 @@ struct PostUniforms {
 fn frame_uniforms(
     frame: &FrameData<'_>,
     light_space: Option<&LightSpace>,
+    view_projection: Mat4,
+    motion_view_projection: Mat4,
     previous_view_projection: Mat4,
 ) -> FrameUniforms {
     let sun = frame.lights.sun.unwrap_or(DirectionalLightItem {
@@ -1433,7 +1445,8 @@ fn frame_uniforms(
     };
 
     FrameUniforms {
-        view_projection: frame.view_projection.to_cols_array_2d(),
+        view_projection: view_projection.to_cols_array_2d(),
+        motion_view_projection: motion_view_projection.to_cols_array_2d(),
         previous_view_projection: previous_view_projection.to_cols_array_2d(),
         light_view_projection,
         camera_position: frame.camera_position.extend(1.0).to_array(),

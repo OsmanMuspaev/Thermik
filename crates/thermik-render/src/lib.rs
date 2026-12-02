@@ -6,6 +6,7 @@
 //! place to be inserted.
 
 mod graph;
+mod jitter;
 mod renderer;
 mod texture;
 
