@@ -10,12 +10,17 @@ struct PostUniforms {
     // drifting by half a texel.
     output_size: vec2<f32>,
     exposure: f32,
+    // How far a motion vector is stretched in the debug view.
+    motion_gain: f32,
+    near: f32,
+    far: f32,
     background: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> post: PostUniforms;
 @group(0) @binding(1) var source_texture: texture_2d<f32>;
 @group(0) @binding(2) var source_sampler: sampler;
+@group(0) @binding(3) var depth_texture: texture_depth_2d;
 
 @vertex
 fn vs_fullscreen(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
@@ -84,4 +89,39 @@ fn fs_tonemap(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> 
     let noise = select(0.0, dither(position.xy), hdr.a > 0.0);
     let encoded = srgb_encode(clamp(mapped + background, vec3<f32>(0.0), vec3<f32>(1.0))) + noise;
     return vec4<f32>(srgb_decode(clamp(encoded, vec3<f32>(0.0), vec3<f32>(1.0))), 1.0);
+}
+
+/// Motion vectors as colour: X in red, Y in green, zero in grey.
+///
+/// The vector is an NDC delta with Y up, so a pixel that moved right and up turns red and green.
+/// The gain is what makes a slow object visible at all; without it most of a real scene sits
+/// within a few steps of grey.
+@fragment
+fn fs_debug_motion(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let source_size = vec2<f32>(textureDimensions(source_texture));
+    let coordinate = vec2<i32>(position.xy / post.output_size * source_size);
+    let motion = textureLoad(source_texture, coordinate, 0).xy;
+    let amplified = clamp(motion * post.motion_gain, vec2<f32>(-1.0), vec2<f32>(1.0));
+    let color = vec3<f32>(0.5 + 0.5 * amplified.x, 0.5 + 0.5 * amplified.y, 0.5);
+    // The surface is sRGB and the hardware encodes what the shader returns, so the display
+    // value has to be decoded first to arrive unchanged.
+    return vec4<f32>(srgb_decode(color), 1.0);
+}
+
+/// Depth in grey, linearized: the near plane is white and the far plane is black.
+@fragment
+fn fs_debug_depth(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let source_size = vec2<f32>(textureDimensions(depth_texture));
+    let coordinate = vec2<i32>(position.xy / post.output_size * source_size);
+    let depth = textureLoad(depth_texture, coordinate, 0);
+    // DirectX depth: 0 at the near plane, 1 at the far plane.
+    let linear = post.near * post.far / (post.far - depth * (post.far - post.near));
+    // A linear ramp over the whole near-to-far range is white almost everywhere in a scene that
+    // occupies a few units of a hundred-unit range. The log scale keeps the near objects apart.
+    let normalized = clamp(
+        log(max(linear, post.near) / post.near) / log(post.far / post.near),
+        0.0,
+        1.0,
+    );
+    return vec4<f32>(srgb_decode(vec3<f32>(1.0 - normalized)), 1.0);
 }

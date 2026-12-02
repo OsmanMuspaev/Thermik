@@ -80,6 +80,9 @@ const SHADOW_SLOPE_BIAS: f32 = 2.0;
 /// Padding added to the light-space bounds so a caster exactly on the border is not clipped.
 const SHADOW_BOUNDS_PADDING: f32 = 1.05;
 
+/// How far a motion vector is stretched in the debug view, so slow movement is visible.
+const MOTION_DEBUG_GAIN: f32 = 100.0;
+
 /// The background behind the geometry, in linear RGB.
 ///
 /// It is added after tone mapping rather than cleared into the HDR target: it used to be the
@@ -93,6 +96,14 @@ const VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayou
     step_mode: wgpu::VertexStepMode::Vertex,
     attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
 };
+
+/// Which diagnostic view replaces the tone-mapped frame, if any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DebugView {
+    Off,
+    Motion,
+    Depth,
+}
 
 /// The surface, imported into the graph rather than allocated by it.
 const SURFACE: ResourceId = ResourceId("surface");
@@ -166,6 +177,10 @@ pub struct FrameData<'a> {
     pub view_projection: Mat4,
     /// Camera position in world units, for the view vector of the BRDF.
     pub camera_position: Vec3,
+    /// Near plane of the camera, used to linearize depth in the debug view.
+    pub near: f32,
+    /// Far plane of the camera, used to linearize depth in the debug view.
+    pub far: f32,
     /// Objects to draw, in any order; the renderer sorts them by layer.
     pub items: &'a [DrawItem],
     /// Lights that reach the frame.
@@ -297,9 +312,12 @@ pub struct Renderer {
     upscale_pipeline: wgpu::RenderPipeline,
     tonemap_pipeline: wgpu::RenderPipeline,
     motion_pipeline: wgpu::RenderPipeline,
+    motion_debug_pipeline: wgpu::RenderPipeline,
+    depth_debug_pipeline: wgpu::RenderPipeline,
     object_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
     post_layout: wgpu::BindGroupLayout,
+    depth_layout: wgpu::BindGroupLayout,
     shadow_bind_group: wgpu::BindGroup,
     frame_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
@@ -321,6 +339,8 @@ pub struct Renderer {
     previous_view_projection: Option<Mat4>,
     /// Which Halton sample the scene uses this frame.
     jitter_index: u32,
+    /// The diagnostic view selected by `THERMIK_DEBUG`.
+    debug: DebugView,
 }
 
 impl Renderer {
@@ -366,6 +386,7 @@ impl Renderer {
         let (width, height) = (width.max(1), height.max(1));
         let scale = configured_scale();
         let render_size = scaled_size(width, height, scale);
+        let debug = configured_debug();
         let capabilities = surface.get_capabilities(&adapter);
 
         // Chosen: an sRGB surface, with the shader writing linear colour. The hardware then
@@ -404,6 +425,7 @@ impl Renderer {
         let texture_layout = texture_layout(&device);
         let shadow_layout = shadow_layout(&device);
         let post_layout = post_layout(&device);
+        let depth_layout = depth_layout(&device);
 
         let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("thermik scene shader"),
@@ -501,36 +523,66 @@ impl Renderer {
             bind_group_layouts: &[Some(&post_layout)],
             immediate_size: 0,
         });
-        let fullscreen =
-            |label: &'static str, fragment: &'static str, target: wgpu::TextureFormat| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(&post_pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &post_shader,
-                        entry_point: Some("vs_fullscreen"),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        buffers: &[],
-                    },
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &post_shader,
-                        entry_point: Some(fragment),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: target,
-                            blend: None,
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
-            };
-        let upscale_pipeline = fullscreen("thermik upscale", "fs_upscale", HDR_FORMAT);
-        let tonemap_pipeline = fullscreen("thermik tonemap", "fs_tonemap", format);
+        let depth_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("thermik depth debug"),
+                bind_group_layouts: &[Some(&depth_layout)],
+                immediate_size: 0,
+            });
+        let fullscreen = |label: &'static str,
+                          fragment: &'static str,
+                          target: wgpu::TextureFormat,
+                          layout: &wgpu::PipelineLayout| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: &post_shader,
+                    entry_point: Some("vs_fullscreen"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &post_shader,
+                    entry_point: Some(fragment),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let upscale_pipeline = fullscreen(
+            "thermik upscale",
+            "fs_upscale",
+            HDR_FORMAT,
+            &post_pipeline_layout,
+        );
+        let tonemap_pipeline = fullscreen(
+            "thermik tonemap",
+            "fs_tonemap",
+            format,
+            &post_pipeline_layout,
+        );
+        let motion_debug_pipeline = fullscreen(
+            "thermik motion debug",
+            "fs_debug_motion",
+            format,
+            &post_pipeline_layout,
+        );
+        let depth_debug_pipeline = fullscreen(
+            "thermik depth debug",
+            "fs_debug_depth",
+            format,
+            &depth_pipeline_layout,
+        );
 
         // The motion pass redraws the geometry with its own vertex stage and tests against the
         // depth the scene pass wrote. It does not write depth: the scene's depth is the truth.
@@ -633,14 +685,18 @@ impl Renderer {
             config,
             scale,
             render_size,
+            debug,
             scene_pipeline,
             shadow_pipeline,
             upscale_pipeline,
             tonemap_pipeline,
             motion_pipeline,
+            motion_debug_pipeline,
+            depth_debug_pipeline,
             object_layout,
             texture_layout,
             post_layout,
+            depth_layout,
             shadow_bind_group,
             frame_buffer,
             frame_bind_group,
@@ -879,26 +935,55 @@ impl Renderer {
             reads: &[SHADOW_MAP],
             writes: &[HDR, DEPTH],
         });
-        graph.add(PassDesc {
-            name: "motion",
-            kind: PassKind::Motion,
-            reads: &[DEPTH],
-            writes: &[MOTION],
-        });
-        // The upscale placeholder sits here, before tone mapping: this is the point where the
-        // real upscaler of M7 goes, and it does not need the scene pass to change.
-        graph.add(PassDesc {
-            name: "upscale",
-            kind: PassKind::Upscale,
-            reads: &[HDR],
-            writes: &[UPSCALED],
-        });
-        graph.add(PassDesc {
-            name: "tonemap",
-            kind: PassKind::Tonemap,
-            reads: &[UPSCALED],
-            writes: &[SURFACE],
-        });
+        match self.debug {
+            DebugView::Off => {
+                graph.add(PassDesc {
+                    name: "motion",
+                    kind: PassKind::Motion,
+                    reads: &[DEPTH],
+                    writes: &[MOTION],
+                });
+                // The upscale placeholder sits here, before tone mapping: this is the point
+                // where the real upscaler of M7 goes, and it does not need the scene pass to
+                // change.
+                graph.add(PassDesc {
+                    name: "upscale",
+                    kind: PassKind::Upscale,
+                    reads: &[HDR],
+                    writes: &[UPSCALED],
+                });
+                graph.add(PassDesc {
+                    name: "tonemap",
+                    kind: PassKind::Tonemap,
+                    reads: &[UPSCALED],
+                    writes: &[SURFACE],
+                });
+            }
+            // The debug views are passes of their own that replace the final image, not branches
+            // inside the scene shader. That is what proves the graph is real.
+            DebugView::Motion => {
+                graph.add(PassDesc {
+                    name: "motion",
+                    kind: PassKind::Motion,
+                    reads: &[DEPTH],
+                    writes: &[MOTION],
+                });
+                graph.add(PassDesc {
+                    name: "motion debug",
+                    kind: PassKind::DebugMotion,
+                    reads: &[MOTION],
+                    writes: &[SURFACE],
+                });
+            }
+            DebugView::Depth => {
+                graph.add(PassDesc {
+                    name: "depth debug",
+                    kind: PassKind::DebugDepth,
+                    reads: &[DEPTH],
+                    writes: &[SURFACE],
+                });
+            }
+        }
 
         let descs = transient_descs(self.render_size, (self.config.width, self.config.height));
         let ordered = graph
@@ -917,7 +1002,12 @@ impl Renderer {
         self.queue.write_buffer(
             &self.post_buffer,
             0,
-            bytemuck::bytes_of(&post_uniforms(self.config.width, self.config.height)),
+            bytemuck::bytes_of(&post_uniforms(
+                self.config.width,
+                self.config.height,
+                frame.near,
+                frame.far,
+            )),
         );
         let upscale_bind = post_bind_group(
             &self.device,
@@ -932,6 +1022,19 @@ impl Renderer {
             &self.post_buffer,
             &views[&UPSCALED],
             &self.sampler,
+        );
+        let motion_debug_bind = post_bind_group(
+            &self.device,
+            &self.post_layout,
+            &self.post_buffer,
+            &views[&MOTION],
+            &self.sampler,
+        );
+        let depth_debug_bind = depth_bind_group(
+            &self.device,
+            &self.depth_layout,
+            &self.post_buffer,
+            &views[&DEPTH],
         );
 
         let mut encoder = self
@@ -963,6 +1066,20 @@ impl Renderer {
                     &self.tonemap_pipeline,
                     &views[&SURFACE],
                     &tonemap_bind,
+                ),
+                PassKind::DebugMotion => self.encode_fullscreen(
+                    &mut encoder,
+                    "thermik motion debug",
+                    &self.motion_debug_pipeline,
+                    &views[&SURFACE],
+                    &motion_debug_bind,
+                ),
+                PassKind::DebugDepth => self.encode_fullscreen(
+                    &mut encoder,
+                    "thermik depth debug",
+                    &self.depth_debug_pipeline,
+                    &views[&SURFACE],
+                    &depth_debug_bind,
                 ),
             }
         }
@@ -1203,6 +1320,15 @@ fn configured_scale() -> f32 {
         .unwrap_or(1.0)
 }
 
+/// The diagnostic view from `THERMIK_DEBUG`; anything unknown means no debug view.
+fn configured_debug() -> DebugView {
+    match std::env::var("THERMIK_DEBUG").ok().as_deref() {
+        Some("motion") => DebugView::Motion,
+        Some("depth") => DebugView::Depth,
+        _ => DebugView::Off,
+    }
+}
+
 /// The scene target size for an output size and a scale, rounded and never zero.
 fn scaled_size(width: u32, height: u32, scale: f32) -> (u32, u32) {
     let scaled = |value: u32| ((value as f32 * scale).round() as u32).max(1);
@@ -1335,6 +1461,34 @@ fn post_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
+fn depth_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("thermik depth debug"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+        ],
+    })
+}
+
 fn post_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -1357,6 +1511,28 @@ fn post_bind_group(
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+fn depth_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buffer: &wgpu::Buffer,
+    view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("thermik depth debug"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(view),
             },
         ],
     })
@@ -1442,7 +1618,10 @@ struct PointUniform {
 struct PostUniforms {
     output_size: [f32; 2],
     exposure: f32,
-    _padding: f32,
+    motion_gain: f32,
+    near: f32,
+    far: f32,
+    _padding: [f32; 2],
     background: [f32; 4],
 }
 
@@ -1512,11 +1691,14 @@ fn frame_uniforms(
     }
 }
 
-fn post_uniforms(width: u32, height: u32) -> PostUniforms {
+fn post_uniforms(width: u32, height: u32, near: f32, far: f32) -> PostUniforms {
     PostUniforms {
         output_size: [width as f32, height as f32],
         exposure: EXPOSURE,
-        _padding: 0.0,
+        motion_gain: MOTION_DEBUG_GAIN,
+        near,
+        far,
+        _padding: [0.0; 2],
         background: [BACKGROUND[0], BACKGROUND[1], BACKGROUND[2], 0.0],
     }
 }

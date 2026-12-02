@@ -80,6 +80,16 @@ impl Camera {
         self.target
     }
 
+    /// Distance to the near plane, in world units.
+    pub fn near(&self) -> f32 {
+        self.near
+    }
+
+    /// Distance to the far plane, in world units.
+    pub fn far(&self) -> f32 {
+        self.far
+    }
+
     /// Where the camera stands.
     pub fn eye(&self) -> Vec3 {
         let (sin_yaw, cos_yaw) = self.yaw.sin_cos();

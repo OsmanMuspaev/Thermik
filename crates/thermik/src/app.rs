@@ -214,8 +214,13 @@ impl Running {
         self.scene.update(&self.time);
 
         let aspect = self.renderer.aspect();
-        let (view_projection, camera_position) = match self.scene.camera() {
-            Ok(camera) => (camera.view_projection(aspect), camera.eye()),
+        let (view_projection, camera_position, near, far) = match self.scene.camera() {
+            Ok(camera) => (
+                camera.view_projection(aspect),
+                camera.eye(),
+                camera.near(),
+                camera.far(),
+            ),
             Err(error) => {
                 eprintln!("{error}");
                 return Control::Exit;
@@ -227,6 +232,8 @@ impl Running {
         let frame = FrameData {
             view_projection,
             camera_position,
+            near,
+            far,
             items: &self.items,
             lights: Lights {
                 sun: self.sun,
