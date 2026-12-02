@@ -288,5 +288,5 @@ fn cube() -> MeshData {
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
-    MeshData { vertices, indices }
+    MeshData::new(vertices, indices)
 }

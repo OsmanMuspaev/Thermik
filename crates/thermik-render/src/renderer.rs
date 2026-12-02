@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec2, Vec3};
-use thermik_core::{MaterialData, MaterialId, MeshData, MeshId, TextureData, Vertex};
+use thermik_core::{Aabb, MaterialData, MaterialId, MeshData, MeshId, TextureData, Vertex};
 use thermik_diag::FrameCounts;
 use thermik_diag::FrameStats;
 use wgpu::rwh::{HasDisplayHandle, HasWindowHandle};
@@ -961,7 +961,7 @@ impl Renderer {
                 vertex_buffer,
                 index_buffer,
                 index_count: mesh.indices.len() as u32,
-                bounds: Aabb::from_vertices(&mesh.vertices),
+                bounds: mesh.bounds,
             },
         );
     }
@@ -2220,73 +2220,6 @@ struct GpuMesh {
     index_count: u32,
     /// Object-space bounds, used to fit the shadow map to what is actually drawn.
     bounds: Aabb,
-}
-
-/// An axis-aligned box in world space.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Aabb {
-    min: Vec3,
-    max: Vec3,
-}
-
-impl Aabb {
-    /// An empty box that any union replaces.
-    const EMPTY: Self = Self {
-        min: Vec3::splat(f32::INFINITY),
-        max: Vec3::splat(f32::NEG_INFINITY),
-    };
-
-    fn from_vertices(vertices: &[Vertex]) -> Self {
-        let mut bounds = Self::EMPTY;
-        for vertex in vertices {
-            let position = Vec3::from_array(vertex.position);
-            bounds.min = bounds.min.min(position);
-            bounds.max = bounds.max.max(position);
-        }
-        bounds
-    }
-
-    fn is_empty(&self) -> bool {
-        self.min.x > self.max.x
-    }
-
-    fn union(self, other: Self) -> Self {
-        Self {
-            min: self.min.min(other.min),
-            max: self.max.max(other.max),
-        }
-    }
-
-    /// The box around the eight transformed corners, which stays correct under rotation.
-    fn transformed(self, matrix: Mat4) -> Self {
-        if self.is_empty() {
-            return self;
-        }
-        let mut bounds = Self::EMPTY;
-        for index in 0..8 {
-            let corner = Vec3::new(
-                if index & 1 == 0 {
-                    self.min.x
-                } else {
-                    self.max.x
-                },
-                if index & 2 == 0 {
-                    self.min.y
-                } else {
-                    self.max.y
-                },
-                if index & 4 == 0 {
-                    self.min.z
-                } else {
-                    self.max.z
-                },
-            );
-            let world = matrix.transform_point3(corner);
-            bounds.min = bounds.min.min(world);
-            bounds.max = bounds.max.max(world);
-        }
-        bounds
-    }
 }
 
 /// The orthographic light camera and the world size of one shadow texel.

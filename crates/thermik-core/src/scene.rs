@@ -55,6 +55,18 @@ impl Spin {
     }
 }
 
+/// Whether an object may be drawn with simplified geometry.
+///
+/// The engine inserts this for every model so a hero object can opt out with `auto_lod(false)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoLod(pub bool);
+
+impl Default for AutoLod {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
 /// Why the scene cannot be shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SceneError {

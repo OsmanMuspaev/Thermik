@@ -1,7 +1,7 @@
 //! What `scene.add(...)` accepts, and how a loaded model becomes scene entities.
 
 use thermik_assets::Model;
-use thermik_core::{Camera, DrawLayer, Entity, MeshInstance, Scene, Spin, Transform};
+use thermik_core::{AutoLod, Camera, DrawLayer, Entity, MeshInstance, Scene, Spin, Transform};
 
 /// The scene being described inside [`App::scene`](crate::App::scene).
 ///
@@ -45,6 +45,8 @@ pub struct ModelSpec {
     pub(crate) scale: f32,
     /// Turn around the model's own Y axis, in radians.
     pub(crate) rotation_y: f32,
+    /// Whether automatic LOD may simplify this model.
+    pub(crate) auto_lod: bool,
 }
 
 /// A model file, resolved against the example assets directory.
@@ -58,6 +60,7 @@ pub fn model(path: &str) -> ModelSpec {
         placement: [0.0; 3],
         scale: 1.0,
         rotation_y: 0.0,
+        auto_lod: true,
     }
 }
 
@@ -91,6 +94,14 @@ impl ModelSpec {
     /// The turn is part of the placement; [`ModelSpec::spin`] adds motion on top of it.
     pub fn rotate_y(mut self, radians: f32) -> Self {
         self.rotation_y = radians;
+        self
+    }
+
+    /// Keeps this model at full detail even when automatic LOD would simplify it.
+    ///
+    /// Use it for a hero object whose silhouette must never change.
+    pub fn auto_lod(mut self, enabled: bool) -> Self {
+        self.auto_lod = enabled;
         self
     }
 }
@@ -139,7 +150,14 @@ impl IntoSceneItem for CameraSpec {
 ///
 /// A node with several primitives gets one entity per primitive as a child of the node, because
 /// one entity carries one mesh and one material.
-pub(crate) fn attach_model(scene: &mut Scene, root: Entity, model: &Model, layer: i16, name: &str) {
+pub(crate) fn attach_model(
+    scene: &mut Scene,
+    root: Entity,
+    model: &Model,
+    layer: i16,
+    name: &str,
+    auto_lod: bool,
+) {
     let mut node_entities = Vec::with_capacity(model.nodes.len());
     for node in &model.nodes {
         let entity = scene.spawn_with_transform(node.transform);
@@ -149,6 +167,7 @@ pub(crate) fn attach_model(scene: &mut Scene, root: Entity, model: &Model, layer
             let drawable = scene.spawn_with_transform(Transform::IDENTITY);
             scene.insert(drawable, DrawLayer(layer));
             scene.insert(drawable, thermik_core::ModelName(name.to_string()));
+            scene.insert(drawable, AutoLod(auto_lod));
             scene.insert(drawable, MeshInstance { mesh, material });
             scene.set_parent(drawable, entity);
         }
@@ -198,7 +217,7 @@ mod tests {
     fn a_model_becomes_one_entity_per_drawable_with_its_layer() {
         let mut scene = Scene::new();
         let root = scene.spawn();
-        attach_model(&mut scene, root, &two_node_model(), 4, "test.glb");
+        attach_model(&mut scene, root, &two_node_model(), 4, "test.glb", true);
         scene.update_globals();
 
         let drawables: Vec<Entity> = scene
@@ -245,10 +264,24 @@ mod tests {
     }
 
     #[test]
+    fn an_auto_lod_override_reaches_every_drawable() {
+        let mut scene = Scene::new();
+        let root = scene.spawn();
+        attach_model(&mut scene, root, &two_node_model(), 0, "test.glb", false);
+
+        let drawables = scene
+            .entities()
+            .filter(|entity| scene.get::<MeshInstance>(*entity).is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(drawables.len(), 1);
+        assert_eq!(scene.get::<AutoLod>(drawables[0]), Some(&AutoLod(false)));
+    }
+
+    #[test]
     fn a_model_root_is_parented_to_the_entity_that_spins_it() {
         let mut scene = Scene::new();
         let root = scene.spawn();
-        attach_model(&mut scene, root, &two_node_model(), 0, "test.glb");
+        attach_model(&mut scene, root, &two_node_model(), 0, "test.glb", true);
         scene.update_globals();
 
         let model_root = scene

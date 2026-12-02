@@ -118,7 +118,14 @@ fn prepare(mut builder: SceneBuilder) -> Result<(Scene, Assets)> {
     let mut assets = Assets::new(asset_root());
     for (root, spec) in std::mem::take(&mut builder.models) {
         let model = assets.load_model(&spec.path)?;
-        attach_model(&mut builder.scene, root, &model, spec.layer, &spec.path);
+        attach_model(
+            &mut builder.scene,
+            root,
+            &model,
+            spec.layer,
+            &spec.path,
+            spec.auto_lod,
+        );
     }
     // A scene that declares no light would draw every surface black, which reads as a broken
     // engine rather than a choice. One default sun is the same good default as the camera.

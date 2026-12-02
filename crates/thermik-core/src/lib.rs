@@ -19,7 +19,9 @@ pub use mesh::{
     Aabb, MaterialData, MaterialId, MeshData, MeshId, MeshInstance, TextureColorSpace, TextureData,
     TextureId, Vertex,
 };
-pub use scene::{Children, DrawLayer, GlobalTransform, ModelName, Parent, Scene, SceneError, Spin};
+pub use scene::{
+    AutoLod, Children, DrawLayer, GlobalTransform, ModelName, Parent, Scene, SceneError, Spin,
+};
 pub use time::Time;
 pub use transform::Transform;
 pub use world::World;
