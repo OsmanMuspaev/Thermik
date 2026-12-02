@@ -181,6 +181,11 @@ which at 60 Hz is the rounding of the refresh interval rather than the panel's c
 limit is therefore not demonstrated by that measurement, and
 [metrics](metrics.md#recorded-measurements) records what it does show.
 
+v0.5.2 closes two gaps left by that note: a benchmark with fewer than three presented intervals
+no longer prints a median, and the pass-name handoff in the GPU timestamp path has a test that
+would fail if names were cleared globally. The 1 ms limit remains unconfirmed, as recorded in
+[risks](risks.md#open-questions).
+
 ## M6 — Automatic tuning
 
 **Size:** L. **Covers:** stage 7. **Tag:** `v0.6.0`.

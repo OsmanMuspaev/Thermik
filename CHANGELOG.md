@@ -14,6 +14,17 @@ commits since the previous tag, in terms of what a user can see — not in terms
 
 Nothing yet.
 
+## [0.5.2] - 2026-12-02
+
+### Fixed
+
+- `THERMIK_BENCH` printed a median from one or two presented frames. A run now needs at least
+  three intervals after the one-second warmup; otherwise it prints `nothing measured` together
+  with the presented count. The measurement protocol and the verification checklist say so.
+- GPU pass timing could apply one frame's pass names to another frame's readback when the map
+  arrived late. Each frame's names now move into the readback slot they were written for, and a
+  test checks that a late readback keeps them.
+
 ## [0.5.1] - 2026-12-02
 
 ### Fixed
