@@ -21,6 +21,9 @@ pub(crate) const HITCH_FRAME_TIME: Duration = Duration::from_micros(25_000);
 /// of the measurement.
 const WARMUP: Duration = Duration::from_secs(1);
 
+/// A median of one or two intervals says more about the sampling than about the frame rate.
+const MIN_SAMPLES: usize = 3;
+
 /// Collects frame intervals and prints a summary when the application ends.
 pub(crate) struct FrameTimer {
     enabled: bool,
@@ -89,18 +92,25 @@ impl FrameTimer {
                 "no frame reached the display (presented 0 of {}); nothing measured",
                 self.attempted
             )
-        } else {
+        } else if self.samples.is_empty() {
             format!(
                 "presented {} of {}, and every one fell inside the one-second warmup; \
                  nothing measured",
                 self.presented, self.attempted
             )
+        } else {
+            format!(
+                "presented {} of {}, but only {} interval(s) survived the warmup; nothing measured",
+                self.presented,
+                self.attempted,
+                self.samples.len()
+            )
         }
     }
 
-    /// The summary line, or `None` when the timer is off or saw no presented frame.
+    /// The summary line, or `None` when too few presented intervals survived.
     pub(crate) fn summary(&self) -> Option<String> {
-        if !self.enabled || self.samples.is_empty() {
+        if !self.enabled || self.samples.len() < MIN_SAMPLES {
             return None;
         }
         let mut sorted = self.samples.clone();
@@ -268,5 +278,19 @@ mod tests {
         let reason = timer.empty_reason();
         assert!(reason.contains("one-second warmup"), "{reason}");
         assert!(reason.contains("presented 2 of 2"), "{reason}");
+    }
+
+    #[test]
+    fn two_presented_intervals_are_too_few_to_report() {
+        let mut timer = FrameTimer::new(true);
+        for interval in [10, 20] {
+            presented(&mut timer, milliseconds(interval));
+        }
+
+        assert!(timer.summary().is_none());
+        let reason = timer.empty_reason();
+        assert!(reason.contains("presented 2 of 2"), "{reason}");
+        assert!(reason.contains("only 2 interval"), "{reason}");
+        assert!(reason.contains("nothing measured"), "{reason}");
     }
 }
