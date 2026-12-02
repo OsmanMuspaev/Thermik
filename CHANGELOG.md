@@ -8,11 +8,40 @@ A release is cut by merging `dev` into `main` with a merge commit and tagging it
 [workflow](docs/en/workflow.md#releases). Entries are written by hand from the `feat` and `fix`
 commits since the previous tag, in terms of what a user can see — not in terms of tasks done.
 
-**Current milestone:** M4 — Upscaler-ready. See [roadmap](docs/en/roadmap.md).
+**Current milestone:** M5 — Diagnostics. See [roadmap](docs/en/roadmap.md).
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- The frame runs through a render graph: every pass declares what it reads and writes, the graph
+  orders the passes and checks that each input has a writer, and intermediate targets are pooled
+  and reused between frames. A pass that reads a texture nobody writes stops the frame with an
+  error naming both, instead of drawing a black image.
+- The scene shades into a linear `RGBA16Float` target, and exposure, ACES tone mapping and the
+  dither moved to a final pass. Bright values survive until the upscaler's insertion point, and
+  the picture is unchanged from 0.3.0.
+- Motion vectors for static and moving geometry, written into an `RG16Float` target at render
+  resolution: current minus previous in NDC, Y up, zero for an object with no history and after a
+  resize. The vectors ignore the camera jitter.
+- A jittered projection: eight Halton points, at most half a pixel of render resolution, applied
+  in clip space. The motion pass uses the unjittered matrix.
+- `THERMIK_SCALE` renders the scene at a fraction of the window and upscales with a bilinear
+  filter that samples at output pixel centres, so a non-integer scale does not drift. The shadow
+  map stays 2048.
+- `THERMIK_DEBUG=motion` and `THERMIK_DEBUG=depth` replace the final image with a motion-vector or
+  depth view. Both are passes of the graph, not branches in the scene shader.
+- Frame time of `many_lights` at scale 1.0 and 0.67 recorded in [metrics](docs/en/metrics.md).
+
+### Changed
+
+- The scene pass no longer tone maps; the final pass writes linear colour and the sRGB surface
+  performs the only encode in the frame.
+- A window opened with `THERMIK_BENCH` stays above other applications. macOS stops presenting an
+  occluded window at the display rate, and the frame-time summary would otherwise measure the
+  loop instead of the frame.
+
+M4 — Upscaler-ready is closed.
 
 ## [0.3.0] - 2026-12-02
 

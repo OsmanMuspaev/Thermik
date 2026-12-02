@@ -8,8 +8,9 @@ sensible defaults, and every claim about performance backed by a measurement.
 > **Status: pre-alpha.** The engine loads a glTF model and draws it through a public API in ten
 > lines: a window, a model, a camera, an orbit camera on the mouse, and a model that turns. The
 > scene is lit by a sun with a shadow map and by point lights, and materials are
-> metallic-roughness PBR. Scene, assets and renderer are separate crates. See the
-> [roadmap](docs/en/roadmap.md).
+> metallic-roughness PBR. The renderer is upscaler-ready: it shades into linear HDR, writes motion
+> vectors, jitters the projection and can render at a reduced scale. Scene, assets and renderer are
+> separate crates. See the [roadmap](docs/en/roadmap.md).
 
 ## What it aims to be
 
@@ -99,6 +100,23 @@ milestone is checked without a person watching it:
 ```bash
 THERMIK_FRAMES=120 cargo run --example load_model
 ```
+
+## Reduced resolution and debug views
+
+Two more environment variables change what the renderer produces:
+
+| Variable | Value | Effect |
+| --- | --- | --- |
+| `THERMIK_SCALE` | `1.0` (default), `0.67` | Render the scene at that fraction of the window and upscale with a bilinear filter. Depth and motion vectors follow the reduced size; the shadow map stays 2048. |
+| `THERMIK_DEBUG` | `motion`, `depth` | Replace the final image with the motion vectors (direction in red and green, zero grey) or with linearized depth (near white, far black). |
+
+```bash
+THERMIK_SCALE=0.67 cargo run --example many_lights
+THERMIK_DEBUG=motion cargo run --example load_model
+```
+
+At `0.67` the image is softer and slightly more stepped than at `1.0`. That is the placeholder for
+the upscaler of M7, not an upscaler: temporal accumulation arrives with it.
 
 ## Contributing
 
