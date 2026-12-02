@@ -37,7 +37,7 @@ affects, in the same pull request.
 | 6 | Reference engine for comparison (for example Bevy) | [Metrics](metrics.md) targets | Open |
 | 7 | Threshold values for metrics | Exit criteria of stages 7 and 8 | Open, after the first measurements |
 | 8 | Experience level in Rust and graphics | How detailed stages 1–3 are documented | Open |
-| 9 | Can the overlay overhead be measured with a presented window on this machine? | Confirming the 1 ms limit of M5 under vertical sync | **Open.** Three attempts ended inside the discarded first second after the display locked; the recorded 0.01 ms is a difference of full frame time measured without vertical sync, with the caveat next to the number in [metrics](metrics.md#recorded-measurements). |
+| 9 | Can the overlay overhead be measured with a presented window on this machine? | Confirming the 1 ms limit of M5 under vertical sync | **Answered in v0.5.1: the window presents, the limit stays unconfirmed.** Six runs of 1200 frames presented 1199 frames each, so the earlier figure was replaced by a real one. Both states then sit on the 60 Hz refresh interval, and the 0.01 ms difference between their medians is the rounding of that interval rather than the panel's cost; [metrics](metrics.md#recorded-measurements) records what the runs do show. Confirming 1 ms needs a frame that is not waiting for vertical sync, which the engine has no switch for yet. |
 
 ### How to close an open question
 

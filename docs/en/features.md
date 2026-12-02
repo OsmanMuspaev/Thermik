@@ -88,10 +88,18 @@ writes linear colour into `COMPOSED` and the overlay pass reads it and writes th
 When it is closed the graph is exactly as in M4. The text uses a built-in 5 by 7 ASCII atlas and
 one quad pass, with no new dependency.
 
+The panel was checked in a running window, not only on the graph. With `THERMIK_OVERLAY=1` the
+tone map writes `COMPOSED`, the overlay reads it back and the surface receives the text; the same
+holds with `THERMIK_DEBUG=motion` and `THERMIK_DEBUG=depth` while the panel is open. That check is
+what v0.5.1 restored: v0.5.0 built the final pipelines only for the surface format, so the first
+frame with the panel open failed validation and the process exited with code 101. A valid graph
+says that every input has a writer, not that a pipeline can draw into the target it was handed.
+
 The overhead is recorded in [metrics](metrics.md#recorded-measurements): a median difference of
-0.01 ms of full frame time across three runs per state, under the 1 ms limit. That is a difference
-of the whole frame as the benchmark times it, not a separate GPU time for the panel; the window
-could not be presented in that session, so the caveat is written next to the number. Timestamp
+0.01 ms of the full frame interval, with 1199 of 1200 frames presented in each of the six runs.
+That is a difference of the whole frame as the benchmark times it, not a separate GPU time for the
+panel. At 60 Hz both states sit on the refresh interval, so the difference is the rounding of
+16.667 ms rather than the panel's cost, and the row says what it does and does not show. Timestamp
 support on this adapter is recorded in [rendering](rendering.md#gpu-timing-on-macos).
 
 ## Hot reload

@@ -247,6 +247,35 @@ condition — a check that silently passes is worse than no check, so it prints 
 
 A red check is never merged around. If a check is wrong, fix the check in its own pull request.
 
+## Verification before a pull request
+
+CI runs four static checks. They are necessary and not sufficient: a frame that fails a `wgpu`
+validation error compiles, lints, tests and documents cleanly, because no test owns a GPU. Every
+change to the renderer, the facade or the examples is therefore also run in a window, one example
+at a time, with the binary started directly:
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+cargo build -q --release --example many_lights
+THERMIK_FRAMES=5 THERMIK_OVERLAY=1 timeout -s KILL 20 ./target/release/examples/many_lights
+THERMIK_FRAMES=5 THERMIK_OVERLAY=1 THERMIK_DEBUG=motion timeout -s KILL 20 ./target/release/examples/many_lights
+THERMIK_FRAMES=5 THERMIK_OVERLAY=1 THERMIK_DEBUG=depth timeout -s KILL 20 ./target/release/examples/many_lights
+THERMIK_FRAMES=5 timeout -s KILL 20 ./target/release/examples/many_lights
+pgrep -fl 'examples/(many_lights|load_model|cube)' || echo none
+```
+
+Each run must exit with code 0 and print nothing on stderr. `timeout` wraps the binary and never
+`cargo run`: killing the wrapper leaves the window alive, and the last command is what finds a
+window that was left behind. The three panel runs are there because the panel changes the frame
+graph and the format of the pass that writes the final image; v0.5.0 passed every other check and
+aborted on the first frame with the panel open.
+
 ## Branch protection
 
 Set once the repository is on a remote:

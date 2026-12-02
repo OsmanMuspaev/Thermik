@@ -248,6 +248,35 @@ merge-коммита, который скрывает, откуда что пр�
 Красную проверку никогда не обходят слиянием. Если проверка неверна, её исправляют отдельным
 пул-реквестом.
 
+## Проверки перед пул-реквестом
+
+CI прогоняет четыре статические проверки. Они необходимы, но недостаточны: кадр, который падает
+с ошибкой валидации `wgpu`, собирается, проходит clippy, тесты и документацию, потому что ни один
+тест не владеет GPU. Поэтому каждое изменение рендерера, фасада или примеров ещё и запускается в
+окне — по одному примеру за раз, бинарник напрямую:
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+cargo build -q --release --example many_lights
+THERMIK_FRAMES=5 THERMIK_OVERLAY=1 timeout -s KILL 20 ./target/release/examples/many_lights
+THERMIK_FRAMES=5 THERMIK_OVERLAY=1 THERMIK_DEBUG=motion timeout -s KILL 20 ./target/release/examples/many_lights
+THERMIK_FRAMES=5 THERMIK_OVERLAY=1 THERMIK_DEBUG=depth timeout -s KILL 20 ./target/release/examples/many_lights
+THERMIK_FRAMES=5 timeout -s KILL 20 ./target/release/examples/many_lights
+pgrep -fl 'examples/(many_lights|load_model|cube)' || echo none
+```
+
+Каждый запуск должен завершиться с кодом 0 и ничего не напечатать в stderr. `timeout` оборачивает
+бинарник, а не `cargo run`: убийство обёртки оставляет окно живым, и последняя команда как раз
+ищет оставленное окно. Три запуска с панелью нужны потому, что панель меняет граф кадра и формат
+прохода, который пишет финальное изображение; v0.5.0 проходил все остальные проверки и падал на
+первом кадре с открытой панелью.
+
 ## Защита веток
 
 Настраивается, когда у репозитория появится удалённый адрес:

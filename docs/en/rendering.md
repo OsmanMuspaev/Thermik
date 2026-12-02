@@ -131,6 +131,15 @@ check, including the debug views that replace the final image. `COMPOSED` is `Rg
 output size, so the hardware still performs the only sRGB encode and the dither is applied once,
 before the overlay samples it.
 
+Since v0.5.1 each of the three final passes exists twice. The tone map, the motion debug view and
+the depth debug view have one pipeline built for the surface format and one built for
+`COMPOSED`; a pipeline declares the format of the target it writes, so a single pipeline cannot
+serve both forms. The target and the pipeline are chosen by the same value, and a test compares
+that choice with the format the graph allocates for the target. The colour scheme does not change:
+`fs_tonemap` writes linear colour either way, and only the hardware encodes it, once, when the
+overlay pass writes the surface. Before v0.5.1 the pipeline was built only for the surface, and
+opening the panel aborted the first frame with a validation error.
+
 ## HDR and the final pass (M4)
 
 The scene shades into `RGBA16Float`, linear, with no tone mapping. Highlights above one survive

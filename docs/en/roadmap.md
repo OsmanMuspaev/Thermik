@@ -170,8 +170,16 @@ every pass added in between.
 - [x] Advice strings generated from the actual frame data
 
 **Exit criteria:** every error in the catalogue is covered by a test; the overlay shows per-pass
-time; the overlay's own overhead is measured and under 1 ms. The overhead was measured at 0.01 ms
-median difference; the vsync caveat is recorded in [metrics](metrics.md#recorded-measurements).
+time; the overlay's own overhead is measured and under 1 ms.
+
+**Fixed after the release.** v0.5.0 shipped the panel unable to open: with `THERMIK_OVERLAY=1`
+the first frame failed validation and the process exited with code 101, because the final
+pipelines were built only for the surface format while the panel sends that pass into the
+`Rgba16Float` target `COMPOSED`. v0.5.1 adds the HDR variants, so the panel draws and presents,
+and the overhead row was measured again with the window presented: 0.01 ms median difference,
+which at 60 Hz is the rounding of the refresh interval rather than the panel's cost. The 1 ms
+limit is therefore not demonstrated by that measurement, and
+[metrics](metrics.md#recorded-measurements) records what it does show.
 
 ## M6 — Automatic tuning
 
