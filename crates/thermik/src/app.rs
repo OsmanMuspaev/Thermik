@@ -101,14 +101,7 @@ impl App {
         let create = move |window: Arc<Window>| {
             let (width, height) = window.size();
             let renderer = pollster::block_on(Renderer::new(window, width, height))?;
-            Ok::<_, Error>(Running::new(
-                renderer,
-                scene,
-                &assets,
-                frame_limit,
-                benchmark,
-                overlay,
-            ))
+            Running::new(renderer, scene, &assets, frame_limit, benchmark, overlay)
         };
 
         match thermik_platform::run(options, create, handle) {
@@ -179,7 +172,7 @@ impl Running {
         frame_limit: Option<u64>,
         benchmark: bool,
         overlay: bool,
-    ) -> Self {
+    ) -> Result<Self> {
         for (id, mesh) in assets.meshes() {
             renderer.upload_mesh(id, mesh);
         }
@@ -188,10 +181,10 @@ impl Running {
             let metallic_roughness = material
                 .metallic_roughness_texture
                 .and_then(|id| assets.texture(id));
-            renderer.upload_material(id, material, base_color, metallic_roughness);
+            renderer.upload_material(id, material, base_color, metallic_roughness)?;
         }
 
-        Self {
+        Ok(Self {
             renderer,
             scene,
             time: Time::default(),
@@ -208,7 +201,7 @@ impl Running {
             timer: FrameTimer::new(benchmark),
             stats: FrameStats::new(),
             overlay_enabled: overlay,
-        }
+        })
     }
 
     fn redraw(&mut self) -> Control {
@@ -591,5 +584,7 @@ mod tests {
 
         assert!(message.contains("absent.glb"));
         assert!(message.contains("examples/assets/absent.glb"));
+        assert!(message.contains("was not found"));
+        assert!(message.contains("What to do"));
     }
 }

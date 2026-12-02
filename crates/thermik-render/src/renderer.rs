@@ -213,6 +213,13 @@ pub enum RendererError {
     NoFormat,
     /// The surface offers no sRGB format, so the frame cannot be encoded exactly once.
     NoSrgbFormat,
+    /// A shader module failed to compile instead of reaching a frame.
+    Shader {
+        /// Which built-in shader failed.
+        label: &'static str,
+        /// The compiler output to quote.
+        detail: String,
+    },
 }
 
 impl fmt::Display for RendererError {
@@ -248,6 +255,9 @@ impl fmt::Display for RendererError {
                  drawing into a linear format would either wash the picture out or need a second \
                  encoding step, and both are worse than stopping here."
             ),
+            Self::Shader { label, detail } => {
+                formatter.write_str(&format_shader_error(label, detail))
+            }
         }
     }
 }
@@ -267,6 +277,17 @@ pub enum RenderError {
     MissingMaterial(MaterialId),
     /// The render graph could not be ordered.
     Graph(GraphError),
+    /// A texture is larger than the device can allocate.
+    TextureTooLarge {
+        /// Which material slot carried it.
+        label: &'static str,
+        /// Requested width in pixels.
+        width: u32,
+        /// Requested height in pixels.
+        height: u32,
+        /// The device's limit on either dimension.
+        limit: u32,
+    },
 }
 
 impl fmt::Display for RenderError {
@@ -298,6 +319,19 @@ impl fmt::Display for RenderError {
                 material.0
             ),
             Self::Graph(error) => write!(formatter, "{error}"),
+            Self::TextureTooLarge {
+                label,
+                width,
+                height,
+                limit,
+            } => write!(
+                formatter,
+                "the {label} texture is {width} by {height} pixels, but this device allows at \
+                 most {limit} in either dimension.\n\
+                 The GPU cannot allocate a texture that large, so the upload was stopped before \
+                 a validation error could abort the process.\n\
+                 What to do: downscale the image in the model and load it again."
+            ),
         }
     }
 }
@@ -457,18 +491,9 @@ impl Renderer {
         let depth_layout = depth_layout(&device);
         let overlay_layout = overlay_layout(&device);
 
-        let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("thermik scene shader"),
-            source: wgpu::ShaderSource::Wgsl(SCENE_SHADER.into()),
-        });
-        let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("thermik post shader"),
-            source: wgpu::ShaderSource::Wgsl(POST_SHADER.into()),
-        });
-        let motion_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("thermik motion shader"),
-            source: wgpu::ShaderSource::Wgsl(MOTION_SHADER.into()),
-        });
+        let scene_shader = shader_module(&device, "thermik scene shader", SCENE_SHADER).await?;
+        let post_shader = shader_module(&device, "thermik post shader", POST_SHADER).await?;
+        let motion_shader = shader_module(&device, "thermik motion shader", MOTION_SHADER).await?;
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("thermik"),
@@ -620,10 +645,8 @@ impl Renderer {
                 bind_group_layouts: &[Some(&overlay_layout)],
                 immediate_size: 0,
             });
-        let overlay_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("thermik overlay shader"),
-            source: wgpu::ShaderSource::Wgsl(OVERLAY_SHADER.into()),
-        });
+        let overlay_shader =
+            shader_module(&device, "thermik overlay shader", OVERLAY_SHADER).await?;
         let overlay_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("thermik overlay"),
             layout: Some(&overlay_pipeline_layout),
@@ -866,7 +889,16 @@ impl Renderer {
         material: &MaterialData,
         base_color: Option<&TextureData>,
         metallic_roughness: Option<&TextureData>,
-    ) {
+    ) -> Result<(), RenderError> {
+        // Check before the upload: wgpu reports an oversized texture at submit time, which is a
+        // validation panic rather than a value the caller can show.
+        let limit = self.device.limits().max_texture_dimension_2d;
+        if let Some(data) = base_color {
+            check_texture("base colour", data, limit)?;
+        }
+        if let Some(data) = metallic_roughness {
+            check_texture("metallic-roughness", data, limit)?;
+        }
         let base_color = match base_color {
             Some(data) => texture::create(&self.device, &self.queue, "thermik base colour", data),
             None => texture::create(
@@ -918,6 +950,7 @@ impl Renderer {
                 bind_group,
             },
         );
+        Ok(())
     }
 
     /// Draws and presents one frame, recording pass timings into `stats`.
@@ -1374,6 +1407,46 @@ impl Renderer {
     }
 }
 
+/// Finds the first line number in a shader compiler message.
+fn shader_error_line(detail: &str) -> Option<u32> {
+    let parse_after = |marker: &str| -> Option<u32> {
+        let start = detail.find(marker)? + marker.len();
+        let digits: String = detail[start..]
+            .chars()
+            .skip_while(|ch| !ch.is_ascii_digit())
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect();
+        digits.parse().ok()
+    };
+    parse_after("wgsl:").or_else(|| parse_after("line").or_else(|| parse_after(":")))
+}
+
+/// Turns a WGSL compiler message into an error that answers what, why and what to do.
+///
+/// The line is taken from the compiler output, not guessed: when the output has no line, the
+/// message says so instead of inventing one.
+pub fn format_shader_error(label: &str, detail: &str) -> String {
+    match shader_error_line(detail) {
+        Some(line) => format!(
+            "the shader `{label}` failed to compile at line {line}: {detail}.\n\
+             The WGSL compiler rejected that line, so no pipeline could be built.\n\
+             What to do: fix line {line} of the shader and restart the application."
+        ),
+        None => format!(
+            "the shader `{label}` failed to compile: {detail}.\n\
+             The WGSL compiler rejected the source, but its output has no line number.\n\
+             What to do: read the compiler output above and fix the reported source."
+        ),
+    }
+}
+
+/// Whether an image fits the device's 2D texture limit.
+///
+/// Checking before upload turns a driver validation panic into a value the caller can report.
+pub fn texture_dimensions_fit(width: u32, height: u32, max_dimension: u32) -> bool {
+    width > 0 && height > 0 && width <= max_dimension && height <= max_dimension
+}
+
 /// The graph of one frame, in both its plain and its overlay form.
 ///
 /// Building it in a pure function lets the input and output declarations be checked without a
@@ -1688,6 +1761,39 @@ fn depth_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             },
         ],
     })
+}
+
+/// Rejects an image larger than the device limit before a GPU allocation is attempted.
+fn check_texture(label: &'static str, data: &TextureData, limit: u32) -> Result<(), RenderError> {
+    if texture_dimensions_fit(data.width, data.height, limit) {
+        return Ok(());
+    }
+    Err(RenderError::TextureTooLarge {
+        label,
+        width: data.width,
+        height: data.height,
+        limit,
+    })
+}
+
+/// Creates a shader module inside an error scope so a bad WGSL file cannot abort the process.
+async fn shader_module(
+    device: &wgpu::Device,
+    label: &'static str,
+    source: &str,
+) -> Result<wgpu::ShaderModule, RendererError> {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    if let Some(error) = scope.pop().await {
+        return Err(RendererError::Shader {
+            label,
+            detail: error.to_string(),
+        });
+    }
+    Ok(module)
 }
 
 fn overlay_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
@@ -2462,6 +2568,61 @@ mod tests {
             .expect("the panel has a composed target");
         assert_eq!(composed.format, HDR_FORMAT);
         assert_eq!((composed.width, composed.height), (1280, 720));
+    }
+
+    #[test]
+    fn a_shader_error_names_the_line_and_the_next_step() {
+        let message = format_shader_error(
+            "scene shader",
+            "Shader validation error: wgsl:14:5: unknown identifier `colour`",
+        );
+        assert!(message.contains("line 14"));
+        assert!(message.contains("scene shader"));
+        assert!(message.contains("The WGSL compiler rejected"));
+        assert!(message.contains("What to do: fix line 14"));
+    }
+
+    #[test]
+    fn a_shader_error_without_a_line_does_not_invent_one() {
+        let message = format_shader_error("post shader", "compiler gave no location");
+        assert!(!message.contains("at line "));
+        assert!(message.contains("no line number"));
+        assert!(message.contains("What to do"));
+    }
+
+    #[test]
+    fn the_texture_limit_is_checked_before_upload() {
+        assert!(texture_dimensions_fit(4096, 4096, 8192));
+        assert!(!texture_dimensions_fit(8193, 1, 8192));
+        assert!(!texture_dimensions_fit(1, 8193, 8192));
+        assert!(!texture_dimensions_fit(0, 1, 8192));
+    }
+
+    #[test]
+    fn an_oversized_texture_message_names_size_and_limit() {
+        let message = RenderError::TextureTooLarge {
+            label: "base colour",
+            width: 9000,
+            height: 7000,
+            limit: 8192,
+        }
+        .to_string();
+        assert!(message.contains("9000 by 7000"));
+        assert!(message.contains("8192"));
+        assert!(message.contains("What to do"));
+    }
+
+    #[test]
+    fn an_unsupported_surface_format_answer_has_all_three_parts() {
+        let message = RendererError::NoSrgbFormat.to_string();
+        assert!(message.contains("no sRGB format"));
+        assert!(message.contains("cannot be encoded exactly once"));
+        assert!(message.contains("What to do"));
+
+        let message = RendererError::NoFormat.to_string();
+        assert!(message.contains("no texture format"));
+        assert!(message.contains("nothing can be drawn"));
+        assert!(message.contains("What to do"));
     }
 
     #[test]

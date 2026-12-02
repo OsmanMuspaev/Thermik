@@ -92,15 +92,17 @@ fn main() -> ExitCode {
         let mesh = MeshId(0);
         renderer.upload_mesh(mesh, &cube());
         let material = MaterialId(0);
-        renderer.upload_material(
-            material,
-            &MaterialData {
-                base_color: [0.82, 0.52, 0.28, 1.0],
-                ..MaterialData::default()
-            },
-            None,
-            None,
-        );
+        renderer
+            .upload_material(
+                material,
+                &MaterialData {
+                    base_color: [0.82, 0.52, 0.28, 1.0],
+                    ..MaterialData::default()
+                },
+                None,
+                None,
+            )
+            .expect("a one-pixel material fits every device");
 
         Ok::<_, thermik_render::RendererError>(App {
             renderer,

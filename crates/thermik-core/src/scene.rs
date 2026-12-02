@@ -349,7 +349,8 @@ mod tests {
         let scene = Scene::new();
         let message = scene.camera().expect_err("no camera").to_string();
         assert!(message.contains("no camera"));
-        assert!(message.contains("scene.add(camera())"));
+        assert!(message.contains("so there is nothing to show"));
+        assert!(message.contains("What to do: add scene.add(camera())"));
     }
 
     #[test]

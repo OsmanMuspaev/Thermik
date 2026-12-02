@@ -15,6 +15,6 @@ mod timing;
 
 pub use graph::GraphError;
 pub use renderer::{
-    DirectionalLightItem, DrawItem, FrameData, Lights, PointLightItem, RenderError, Renderer,
-    RendererError, MAX_POINT_LIGHTS,
+    format_shader_error, texture_dimensions_fit, DirectionalLightItem, DrawItem, FrameData, Lights,
+    PointLightItem, RenderError, Renderer, RendererError, MAX_POINT_LIGHTS,
 };

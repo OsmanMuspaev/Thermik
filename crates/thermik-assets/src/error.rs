@@ -3,6 +3,8 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use gltf::Error as GltfError;
+
 /// A failure while resolving or reading an asset.
 #[derive(Debug)]
 pub enum AssetError {
@@ -18,7 +20,16 @@ pub enum AssetError {
         /// The absolute path that was read.
         path: PathBuf,
         /// What the reader reported.
-        source: gltf::Error,
+        source: GltfError,
+    },
+    /// An external image named by the glTF file could not be read.
+    Texture {
+        /// The model that references the image.
+        model: PathBuf,
+        /// The image URI as written in the glTF file.
+        image: String,
+        /// What the reader reported.
+        source: GltfError,
     },
 }
 
@@ -42,6 +53,18 @@ impl fmt::Display for AssetError {
                  images are embedded or sit next to it.",
                 path.display()
             ),
+            Self::Texture {
+                model,
+                image,
+                source,
+            } => write!(
+                formatter,
+                "the texture `{image}` used by the model at {} could not be read: {source}.\n\
+                 The glTF file names an external image that is missing or unreadable.\n\
+                 What to do: put `{image}` next to the model or export the model with the image \
+                 embedded in the .glb.",
+                model.display()
+            ),
         }
     }
 }
@@ -50,7 +73,7 @@ impl std::error::Error for AssetError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::NotFound { .. } => None,
-            Self::Invalid { source, .. } => Some(source),
+            Self::Invalid { source, .. } | Self::Texture { source, .. } => Some(source),
         }
     }
 }
