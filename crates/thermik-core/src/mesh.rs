@@ -5,6 +5,7 @@
 //! independent of each other.
 
 use bytemuck::{Pod, Zeroable};
+use glam::Vec3;
 
 /// One vertex as the renderer consumes it.
 #[repr(C)]
@@ -16,6 +17,97 @@ pub struct Vertex {
     pub normal: [f32; 3],
     /// Texture coordinates, zero when the asset has no UV channel.
     pub uv: [f32; 2],
+}
+
+/// An axis-aligned box in world or object space.
+///
+/// Frustum tests and the light camera need bounds before the renderer touches a frame, so the
+/// box lives with the CPU-side data instead of being recomputed from vertices every frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Aabb {
+    /// Minimum corner.
+    pub min: Vec3,
+    /// Maximum corner.
+    pub max: Vec3,
+}
+
+impl Default for Aabb {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl Aabb {
+    /// An empty box that any union replaces.
+    pub const EMPTY: Self = Self {
+        min: Vec3::splat(f32::INFINITY),
+        max: Vec3::splat(f32::NEG_INFINITY),
+    };
+
+    /// The smallest box containing every vertex.
+    pub fn from_vertices(vertices: &[Vertex]) -> Self {
+        let mut bounds = Self::EMPTY;
+        for vertex in vertices {
+            let position = Vec3::from_array(vertex.position);
+            bounds.min = bounds.min.min(position);
+            bounds.max = bounds.max.max(position);
+        }
+        bounds
+    }
+
+    /// Whether no vertex has been added yet.
+    pub fn is_empty(&self) -> bool {
+        self.min.x > self.max.x
+    }
+
+    /// The smallest box containing both inputs.
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+        }
+    }
+
+    /// The box around the eight transformed corners, which stays correct under rotation.
+    pub fn transformed(self, matrix: glam::Mat4) -> Self {
+        if self.is_empty() {
+            return self;
+        }
+        let mut bounds = Self::EMPTY;
+        for index in 0..8 {
+            let corner = Vec3::new(
+                if index & 1 == 0 {
+                    self.min.x
+                } else {
+                    self.max.x
+                },
+                if index & 2 == 0 {
+                    self.min.y
+                } else {
+                    self.max.y
+                },
+                if index & 4 == 0 {
+                    self.min.z
+                } else {
+                    self.max.z
+                },
+            );
+            let world = matrix.transform_point3(corner);
+            bounds.min = bounds.min.min(world);
+            bounds.max = bounds.max.max(world);
+        }
+        bounds
+    }
+
+    /// Centre of the box; undefined for an empty box.
+    pub fn center(self) -> Vec3 {
+        (self.min + self.max) * 0.5
+    }
+
+    /// Half-extents of the box; undefined for an empty box.
+    pub fn extents(self) -> Vec3 {
+        (self.max - self.min) * 0.5
+    }
 }
 
 /// A mesh ready for upload: vertices and triangle indices.

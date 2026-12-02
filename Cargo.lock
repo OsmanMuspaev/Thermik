@@ -2153,6 +2153,10 @@ version = "0.5.2"
 [[package]]
 name = "thermik-auto"
 version = "0.5.2"
+dependencies = [
+ "glam 0.33.12",
+ "thermik-core",
+]
 
 [[package]]
 name = "thermik-core"
