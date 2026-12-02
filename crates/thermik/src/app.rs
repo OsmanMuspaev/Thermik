@@ -8,6 +8,7 @@ use thermik_assets::Assets;
 use thermik_core::{
     DirectionalLight, DrawLayer, GlobalTransform, MeshInstance, PointLight, Scene, Time,
 };
+use thermik_diag::{FrameStage, FrameStats};
 use thermik_platform::{Control, Event, KeyCode, MouseButton, RunError, Window, WindowOptions};
 use thermik_render::{
     DirectionalLightItem, DrawItem, FrameData, Lights, PointLightItem, Renderer, MAX_POINT_LIGHTS,
@@ -159,6 +160,7 @@ struct Running {
     points: Vec<PointLightItem>,
     started: Instant,
     timer: FrameTimer,
+    stats: FrameStats,
 }
 
 impl Running {
@@ -195,26 +197,33 @@ impl Running {
             points: Vec::new(),
             started: Instant::now(),
             timer: FrameTimer::new(benchmark),
+            stats: FrameStats::new(),
         }
     }
 
     fn redraw(&mut self) -> Control {
         let now = Instant::now();
         let interval = now.duration_since(self.last_frame);
+        let elapsed = now.duration_since(self.started);
         // The measurement uses the unclamped interval: a stall is exactly what the share of slow
         // frames exists to show, and clamping it to the simulation step would hide it.
-        self.timer.record(self.started.elapsed(), interval);
+        self.timer.record(elapsed, interval);
+        self.stats.record_frame(elapsed, interval);
         let step = interval.as_secs_f32().min(Time::MAX_STEP);
         self.last_frame = now;
         self.time.tick(step);
 
+        let mut mark = Instant::now();
         let (yaw, pitch) = self.keys.turn();
         if yaw != 0.0 || pitch != 0.0 {
             if let Some(camera) = self.scene.camera_mut() {
                 camera.orbit(yaw * TURN_SPEED * step, pitch * TURN_SPEED * step);
             }
         }
+        self.stats
+            .record_stage(elapsed, FrameStage::Input, mark.elapsed());
 
+        mark = Instant::now();
         self.scene.update(&self.time);
 
         let aspect = self.renderer.aspect();
@@ -230,7 +239,10 @@ impl Running {
                 return Control::Exit;
             }
         };
+        self.stats
+            .record_stage(elapsed, FrameStage::Update, mark.elapsed());
 
+        mark = Instant::now();
         extract_into(&self.scene, &mut self.items);
         extract_lights(&self.scene, &mut self.sun, &mut self.points);
         let frame = FrameData {
@@ -244,7 +256,14 @@ impl Running {
                 points: &self.points,
             },
         };
-        if let Err(error) = self.renderer.render(&frame) {
+        self.stats
+            .record_stage(elapsed, FrameStage::Extract, mark.elapsed());
+
+        mark = Instant::now();
+        let rendered = self.renderer.render(&frame);
+        self.stats
+            .record_stage(elapsed, FrameStage::Render, mark.elapsed());
+        if let Err(error) = rendered {
             eprintln!("{error}");
             return Control::Exit;
         }
