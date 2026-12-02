@@ -14,13 +14,25 @@ use thermik_core::{MaterialData, MaterialId, MeshData, MeshId, TextureData, Vert
 use wgpu::rwh::{HasDisplayHandle, HasWindowHandle};
 use wgpu::util::DeviceExt;
 
+use crate::graph::{
+    GraphError, PassDesc, PassKind, RenderGraph, ResourceId, TextureDesc, TransientPool,
+};
 use crate::texture;
 
-/// The shader every draw call uses.
-const SHADER: &str = include_str!("shader.wgsl");
+/// The shader that shades geometry and fills the shadow map.
+const SCENE_SHADER: &str = include_str!("scene.wgsl");
+
+/// The shader for the fullscreen passes: upscale and tone mapping.
+const POST_SHADER: &str = include_str!("post.wgsl");
 
 /// Depth format with enough precision that a cube of edge one shows no fighting.
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// The scene renders into half-float colour, before tone mapping.
+///
+/// Sixteen bits of float hold highlights far above one, which is exactly what an upscaler and a
+/// tone mapper need to see; an 8-bit target would clip them at the scene pass.
+const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// Most point lights the shader evaluates. The uniform array is fixed at this size, and the
 /// extraction stops adding lights beyond it.
@@ -61,13 +73,12 @@ const SHADOW_SLOPE_BIAS: f32 = 2.0;
 /// Padding added to the light-space bounds so a caster exactly on the border is not clipped.
 const SHADOW_BOUNDS_PADDING: f32 = 1.05;
 
-/// The background the frame starts from.
-const CLEAR_COLOR: wgpu::Color = wgpu::Color {
-    r: 0.02,
-    g: 0.03,
-    b: 0.05,
-    a: 1.0,
-};
+/// The background behind the geometry, in linear RGB.
+///
+/// It is added after tone mapping rather than cleared into the HDR target: it used to be the
+/// surface clear, which the hardware encoded directly, and running it through the curve would
+/// change a colour that is not lit in the first place.
+const BACKGROUND: [f32; 3] = [0.02, 0.03, 0.05];
 
 /// How `wgpu` reads a [`Vertex`] buffer.
 const VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
@@ -75,6 +86,21 @@ const VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayou
     step_mode: wgpu::VertexStepMode::Vertex,
     attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
 };
+
+/// The surface, imported into the graph rather than allocated by it.
+const SURFACE: ResourceId = ResourceId("surface");
+
+/// The shadow map, kept between frames because its size never follows the window.
+const SHADOW_MAP: ResourceId = ResourceId("shadow");
+
+/// The scene's linear colour target, at render resolution.
+const HDR: ResourceId = ResourceId("hdr");
+
+/// The scene's depth buffer, at render resolution.
+const DEPTH: ResourceId = ResourceId("depth");
+
+/// The upscaled linear colour that the tone map reads.
+const UPSCALED: ResourceId = ResourceId("upscaled");
 
 /// One thing to draw this frame, extracted from the scene.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -198,6 +224,8 @@ pub enum RenderError {
     MissingMesh(MeshId),
     /// A draw item names a material that was never uploaded.
     MissingMaterial(MaterialId),
+    /// The render graph could not be ordered.
+    Graph(GraphError),
 }
 
 impl fmt::Display for RenderError {
@@ -228,6 +256,7 @@ impl fmt::Display for RenderError {
                  renderer before the first frame.",
                 material.0
             ),
+            Self::Graph(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -246,19 +275,24 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    pipeline: wgpu::RenderPipeline,
+    scene_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
+    upscale_pipeline: wgpu::RenderPipeline,
+    tonemap_pipeline: wgpu::RenderPipeline,
+    object_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
+    post_layout: wgpu::BindGroupLayout,
     shadow_bind_group: wgpu::BindGroup,
     frame_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
-    object_layout: wgpu::BindGroupLayout,
     object_buffer: wgpu::Buffer,
     object_bind_group: wgpu::BindGroup,
     object_capacity: u32,
     object_stride: u32,
-    depth: DepthTarget,
     shadow_map: ShadowMap,
+    pool: TransientPool,
+    sampler: wgpu::Sampler,
+    post_buffer: wgpu::Buffer,
     meshes: HashMap<MeshId, GpuMesh>,
     materials: HashMap<MaterialId, GpuMaterial>,
 }
@@ -341,10 +375,15 @@ impl Renderer {
         let object_layout = buffer_layout(&device, "thermik object", true);
         let texture_layout = texture_layout(&device);
         let shadow_layout = shadow_layout(&device);
+        let post_layout = post_layout(&device);
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("thermik shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("thermik scene shader"),
+            source: wgpu::ShaderSource::Wgsl(SCENE_SHADER.into()),
+        });
+        let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("thermik post shader"),
+            source: wgpu::ShaderSource::Wgsl(POST_SHADER.into()),
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -358,11 +397,11 @@ impl Renderer {
             immediate_size: 0,
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let scene_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("thermik main"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &scene_shader,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &[Some(VERTEX_LAYOUT)],
@@ -377,11 +416,11 @@ impl Renderer {
             }),
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &scene_shader,
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format,
+                    format: HDR_FORMAT,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -402,7 +441,7 @@ impl Renderer {
             label: Some("thermik shadow"),
             layout: Some(&shadow_pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &scene_shader,
                 entry_point: Some("vs_shadow"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &[Some(VERTEX_LAYOUT)],
@@ -424,6 +463,42 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+
+        let post_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("thermik post"),
+            bind_group_layouts: &[Some(&post_layout)],
+            immediate_size: 0,
+        });
+        let fullscreen =
+            |label: &'static str, fragment: &'static str, target: wgpu::TextureFormat| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&post_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &post_shader,
+                        entry_point: Some("vs_fullscreen"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &post_shader,
+                        entry_point: Some(fragment),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: target,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+        let upscale_pipeline = fullscreen("thermik upscale", "fs_upscale", HDR_FORMAT);
+        let tonemap_pipeline = fullscreen("thermik tonemap", "fs_tonemap", format);
 
         let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("thermik frame uniforms"),
@@ -449,9 +524,25 @@ impl Renderer {
         let object_buffer = object_buffer(&device, object_stride, object_capacity);
         let object_bind_group = object_bind_group(&device, &object_layout, &object_buffer);
 
-        let depth = DepthTarget::new(&device, config.width, config.height);
+        let post_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("thermik post uniforms"),
+            size: size_of::<PostUniforms>() as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let shadow_map = ShadowMap::new(&device);
         let shadow_bind_group = shadow_bind_group(&device, &shadow_layout, &shadow_map.view);
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("thermik post sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
 
         let factory_window = window.clone();
         let surface_factory = Box::new(
@@ -468,19 +559,24 @@ impl Renderer {
             device,
             queue,
             config,
-            pipeline,
+            scene_pipeline,
             shadow_pipeline,
+            upscale_pipeline,
+            tonemap_pipeline,
+            object_layout,
             texture_layout,
+            post_layout,
             shadow_bind_group,
             frame_buffer,
             frame_bind_group,
-            object_layout,
             object_buffer,
             object_bind_group,
             object_capacity,
             object_stride,
-            depth,
             shadow_map,
+            pool: TransientPool::new(),
+            sampler,
+            post_buffer,
             meshes: HashMap::new(),
             materials: HashMap::new(),
         })
@@ -496,7 +592,7 @@ impl Renderer {
         self.config.width as f32 / self.config.height as f32
     }
 
-    /// Rebuilds the surface and the depth texture for a new window size.
+    /// Rebuilds the surface for a new window size.
     ///
     /// A zero size means the window is minimised: the surface cannot be configured with it, and
     /// the next frame is skipped until it comes back.
@@ -507,7 +603,6 @@ impl Renderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
-        self.depth = DepthTarget::new(&self.device, width, height);
     }
 
     /// Uploads a mesh, replacing any earlier upload with the same handle.
@@ -662,9 +757,73 @@ impl Renderer {
             wgpu::CurrentSurfaceTexture::Validation => return Err(RenderError::Validation),
         };
 
-        let view = frame_texture
+        let surface_view = frame_texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut graph = RenderGraph::new();
+        if light_space.is_some() {
+            graph.add(PassDesc {
+                name: "shadow",
+                kind: PassKind::Shadow,
+                reads: &[],
+                writes: &[SHADOW_MAP],
+            });
+        }
+        graph.add(PassDesc {
+            name: "scene",
+            kind: PassKind::Scene,
+            reads: &[SHADOW_MAP],
+            writes: &[HDR, DEPTH],
+        });
+        // The upscale placeholder sits here, before tone mapping: this is the point where the
+        // real upscaler of M7 goes, and it does not need the scene pass to change.
+        graph.add(PassDesc {
+            name: "upscale",
+            kind: PassKind::Upscale,
+            reads: &[HDR],
+            writes: &[UPSCALED],
+        });
+        graph.add(PassDesc {
+            name: "tonemap",
+            kind: PassKind::Tonemap,
+            reads: &[UPSCALED],
+            writes: &[SURFACE],
+        });
+
+        let descs = transient_descs(self.config.width, self.config.height);
+        let ordered = graph
+            .order(&[SURFACE, SHADOW_MAP], &descs)
+            .map_err(RenderError::Graph)?;
+
+        self.pool.begin_frame();
+        let mut views: HashMap<ResourceId, wgpu::TextureView> = HashMap::new();
+        for (resource, desc) in &descs {
+            let view = self.pool.acquire(&self.device, *desc);
+            views.insert(*resource, view);
+        }
+        views.insert(SURFACE, surface_view);
+        views.insert(SHADOW_MAP, self.shadow_map.view.clone());
+
+        self.queue.write_buffer(
+            &self.post_buffer,
+            0,
+            bytemuck::bytes_of(&post_uniforms(self.config.width, self.config.height)),
+        );
+        let upscale_bind = post_bind_group(
+            &self.device,
+            &self.post_layout,
+            &self.post_buffer,
+            &views[&HDR],
+            &self.sampler,
+        );
+        let tonemap_bind = post_bind_group(
+            &self.device,
+            &self.post_layout,
+            &self.post_buffer,
+            &views[&UPSCALED],
+            &self.sampler,
+        );
 
         let mut encoder = self
             .device
@@ -672,87 +831,145 @@ impl Renderer {
                 label: Some("thermik frame"),
             });
 
-        if light_space.is_some() {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("thermik shadow pass"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.shadow_map.view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
-            pass.set_pipeline(&self.shadow_pipeline);
-            pass.set_bind_group(0, &self.frame_bind_group, &[]);
-            for (index, item) in order.iter().enumerate() {
-                let mesh = self
-                    .meshes
-                    .get(&item.mesh)
-                    .ok_or(RenderError::MissingMesh(item.mesh))?;
-                let offset = index as u32 * self.object_stride;
-                pass.set_bind_group(1, &self.object_bind_group, &[offset]);
-                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
-            }
-        }
-
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("thermik main pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth.view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.frame_bind_group, &[]);
-            pass.set_bind_group(3, &self.shadow_bind_group, &[]);
-            for (index, item) in order.iter().enumerate() {
-                let mesh = self
-                    .meshes
-                    .get(&item.mesh)
-                    .ok_or(RenderError::MissingMesh(item.mesh))?;
-                let material = self
-                    .materials
-                    .get(&item.material)
-                    .ok_or(RenderError::MissingMaterial(item.material))?;
-                let offset = index as u32 * self.object_stride;
-                pass.set_bind_group(1, &self.object_bind_group, &[offset]);
-                pass.set_bind_group(2, &material.bind_group, &[]);
-                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+        for index in ordered {
+            let pass = graph.pass(index);
+            match pass.kind {
+                PassKind::Shadow => self.encode_shadow(&mut encoder, &order),
+                PassKind::Scene => {
+                    self.encode_scene(&mut encoder, &views[&HDR], &views[&DEPTH], &order)
+                }
+                PassKind::Upscale => self.encode_fullscreen(
+                    &mut encoder,
+                    "thermik upscale",
+                    &self.upscale_pipeline,
+                    &views[&UPSCALED],
+                    &upscale_bind,
+                ),
+                PassKind::Tonemap => self.encode_fullscreen(
+                    &mut encoder,
+                    "thermik tonemap",
+                    &self.tonemap_pipeline,
+                    &views[&SURFACE],
+                    &tonemap_bind,
+                ),
             }
         }
 
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame_texture);
         Ok(())
+    }
+
+    fn encode_shadow(&self, encoder: &mut wgpu::CommandEncoder, order: &[&DrawItem]) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("thermik shadow pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.shadow_map.view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        pass.set_pipeline(&self.shadow_pipeline);
+        pass.set_bind_group(0, &self.frame_bind_group, &[]);
+        for (index, item) in order.iter().enumerate() {
+            let Some(mesh) = self.meshes.get(&item.mesh) else {
+                continue;
+            };
+            let offset = index as u32 * self.object_stride;
+            pass.set_bind_group(1, &self.object_bind_group, &[offset]);
+            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+        }
+    }
+
+    fn encode_scene(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        color: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        order: &[&DrawItem],
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("thermik main pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    // Transparent black: alpha zero means "nothing drawn here", which the tone
+                    // map turns into the background.
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        pass.set_pipeline(&self.scene_pipeline);
+        pass.set_bind_group(0, &self.frame_bind_group, &[]);
+        pass.set_bind_group(3, &self.shadow_bind_group, &[]);
+        for (index, item) in order.iter().enumerate() {
+            let (Some(mesh), Some(material)) = (
+                self.meshes.get(&item.mesh),
+                self.materials.get(&item.material),
+            ) else {
+                continue;
+            };
+            let offset = index as u32 * self.object_stride;
+            pass.set_bind_group(1, &self.object_bind_group, &[offset]);
+            pass.set_bind_group(2, &material.bind_group, &[]);
+            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+        }
+    }
+
+    fn encode_fullscreen(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        label: &str,
+        pipeline: &wgpu::RenderPipeline,
+        target: &wgpu::TextureView,
+        bind_group: &wgpu::BindGroup,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     fn ensure_object_capacity(&mut self, count: usize) {
@@ -765,6 +982,29 @@ impl Renderer {
         self.object_bind_group =
             object_bind_group(&self.device, &self.object_layout, &self.object_buffer);
     }
+}
+
+/// The transient targets of one frame, at the given size.
+fn transient_descs(width: u32, height: u32) -> HashMap<ResourceId, TextureDesc> {
+    let color = TextureDesc {
+        width,
+        height,
+        format: HDR_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+    };
+    let mut descs = HashMap::new();
+    descs.insert(HDR, color);
+    descs.insert(UPSCALED, color);
+    descs.insert(
+        DEPTH,
+        TextureDesc {
+            width,
+            height,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        },
+    );
+    descs
 }
 
 /// Sorts draw items by layer, keeping the extraction order within a layer.
@@ -859,6 +1099,67 @@ fn texture_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
+fn post_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("thermik post"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    })
+}
+
+fn post_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buffer: &wgpu::Buffer,
+    view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("thermik post"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
 fn object_buffer(device: &wgpu::Device, stride: u32, capacity: u32) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("thermik object uniforms"),
@@ -931,6 +1232,16 @@ struct PointUniform {
     color_intensity: [f32; 4],
 }
 
+/// The uniforms the fullscreen passes read.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct PostUniforms {
+    output_size: [f32; 2],
+    exposure: f32,
+    _padding: f32,
+    background: [f32; 4],
+}
+
 fn frame_uniforms(frame: &FrameData<'_>, light_space: Option<&LightSpace>) -> FrameUniforms {
     let sun = frame.lights.sun.unwrap_or(DirectionalLightItem {
         direction: Vec3::NEG_Y,
@@ -986,6 +1297,15 @@ fn frame_uniforms(frame: &FrameData<'_>, light_space: Option<&LightSpace>) -> Fr
             0,
         ],
         points,
+    }
+}
+
+fn post_uniforms(width: u32, height: u32) -> PostUniforms {
+    PostUniforms {
+        output_size: [width as f32, height as f32],
+        exposure: EXPOSURE,
+        _padding: 0.0,
+        background: [BACKGROUND[0], BACKGROUND[1], BACKGROUND[2], 0.0],
     }
 }
 
@@ -1192,13 +1512,6 @@ struct GpuMaterial {
     bind_group: wgpu::BindGroup,
 }
 
-/// The depth texture, recreated whenever the surface size changes.
-struct DepthTarget {
-    /// Kept alive by the view in practice, but owning it states the dependency plainly.
-    _texture: wgpu::Texture,
-    view: wgpu::TextureView,
-}
-
 /// The directional shadow map: one depth texture, drawn into by the shadow pass and sampled by
 /// the main pass.
 struct ShadowMap {
@@ -1221,30 +1534,6 @@ impl ShadowMap {
             dimension: wgpu::TextureDimension::D2,
             format: DEPTH_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Self {
-            _texture: texture,
-            view,
-        }
-    }
-}
-
-impl DepthTarget {
-    fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("thermik depth"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1363,5 +1652,16 @@ mod tests {
         let message = RenderError::MissingMesh(MeshId(7)).to_string();
         assert!(message.contains("mesh 7"));
         assert!(message.contains("never uploaded"));
+    }
+
+    #[test]
+    fn a_graph_error_reaches_the_caller_with_its_own_text() {
+        let message = RenderError::Graph(GraphError::UnwrittenInput {
+            pass: "tonemap",
+            resource: HDR.0,
+        })
+        .to_string();
+        assert!(message.contains("tonemap"));
+        assert!(message.contains("hdr"));
     }
 }

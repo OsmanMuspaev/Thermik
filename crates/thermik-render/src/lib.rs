@@ -1,12 +1,15 @@
 //! Renderer, render graph and materials.
 //!
-//! M2 keeps one [`Renderer`] that owns the device and the surface and draws an extracted frame:
-//! a camera matrix plus a list of [`DrawItem`]s. The render graph arrives with M4, and the
-//! scene never appears in this crate's API.
+//! One [`Renderer`] owns the device and the surface and draws an extracted frame: a camera
+//! matrix plus a list of [`DrawItem`]s. The scene never appears in this crate's API. The frame
+//! runs through a small render graph, so passes declare their targets and an upscaler has a
+//! place to be inserted.
 
+mod graph;
 mod renderer;
 mod texture;
 
+pub use graph::GraphError;
 pub use renderer::{
     DirectionalLightItem, DrawItem, FrameData, Lights, PointLightItem, RenderError, Renderer,
     RendererError, MAX_POINT_LIGHTS,

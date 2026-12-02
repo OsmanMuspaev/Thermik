@@ -1,4 +1,7 @@
-// Cook-Torrance metallic-roughness shading, tone mapping and sRGB output.
+// Cook-Torrance metallic-roughness shading into a linear HDR target.
+//
+// Tone mapping, dither and the sRGB encode live in the post shader: an upscaler has to see
+// linear values before the highlights are compressed.
 
 const PI: f32 = 3.141592653589793;
 const MAX_POINT_LIGHTS: u32 = 8u;
@@ -211,48 +214,6 @@ fn shade_surface(
     return (diffuse + specular) * radiance * n_dot_l;
 }
 
-/// ACES filmic curve, Narkowicz's fitted version.
-///
-/// Chosen over Khronos PBR Neutral because it is four constants and a division: no lookup table,
-/// no extra texture, and its highlight rolloff is the one most reference renders are compared
-/// against.
-fn aces_fitted(color: vec3<f32>) -> vec3<f32> {
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    return clamp(
-        (color * (a * color + b)) / (color * (c * color + d) + e),
-        vec3<f32>(0.0),
-        vec3<f32>(1.0),
-    );
-}
-
-/// The exact sRGB transfer functions, not a 2.2 power: the piecewise curve is what the hardware
-/// applies to the surface, and dithering has to happen in the same encoded space.
-fn srgb_encode(color: vec3<f32>) -> vec3<f32> {
-    let low = color * 12.92;
-    let high = 1.055 * pow(max(color, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055;
-    return select(high, low, color <= vec3<f32>(0.0031308));
-}
-
-fn srgb_decode(color: vec3<f32>) -> vec3<f32> {
-    let low = color / 12.92;
-    let high = pow(max(color + 0.055, vec3<f32>(0.0)) / 1.055, vec3<f32>(2.4));
-    return select(high, low, color <= vec3<f32>(0.04045));
-}
-
-/// Half a step of interleaved gradient noise, in encoded units.
-///
-/// An 8-bit target bands a smooth gradient; a fraction of a step of noise turns the bands into
-/// grain, which the eye does not read as an error. It is applied in the encoded space, where a
-/// step is perceptually uniform, and decoded again before the hardware encodes the surface.
-fn dither(pixel: vec2<f32>) -> f32 {
-    let noise = fract(52.9829189 * fract(dot(pixel, vec2<f32>(0.06711056, 0.00583715))));
-    return (noise - 0.5) / 255.0;
-}
-
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // The sampler undoes the sRGB curve of the colour texture only; the packed texture is bound
@@ -296,10 +257,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let hemisphere = mix(frame.ambient_ground.xyz, frame.ambient_sky.xyz, normal.y * 0.5 + 0.5);
     color += hemisphere * frame.ambient_strength * albedo;
 
-    color *= frame.exposure;
-    let mapped = aces_fitted(color);
-
-    // The surface is sRGB, so the shader returns linear colour and the hardware encodes it once.
-    let encoded = srgb_encode(mapped) + dither(input.clip_position.xy);
-    return vec4<f32>(srgb_decode(clamp(encoded, vec3<f32>(0.0), vec3<f32>(1.0))), 1.0);
+    // Linear, not tone mapped: the upscaler sits between this pass and the tonemap, and it
+    // cannot recover highlights that were already compressed here. Alpha marks coverage so the
+    // tonemap can put the background behind the geometry without tone mapping it.
+    return vec4<f32>(color, 1.0);
 }
