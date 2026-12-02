@@ -112,6 +112,47 @@ enum DebugView {
     Depth,
 }
 
+/// Where the last image pass writes, and therefore which pipeline it needs.
+///
+/// The panel samples the finished image, so with the panel open the last image pass writes
+/// `COMPOSED` in [`HDR_FORMAT`]; with it closed it writes the sRGB surface. A pipeline is built
+/// for exactly one target format, so this decision and the pipeline choice must never be made
+/// separately — that mismatch aborted the first frame with the panel open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinalTarget {
+    /// The sRGB surface, the M4 path.
+    Surface,
+    /// `COMPOSED`, read by the overlay pass afterwards.
+    Composed,
+}
+
+impl FinalTarget {
+    /// The target for a frame, given whether the panel is shown.
+    fn for_overlay(overlay: bool) -> Self {
+        if overlay {
+            Self::Composed
+        } else {
+            Self::Surface
+        }
+    }
+
+    /// The resource the last image pass writes.
+    fn resource(self) -> ResourceId {
+        match self {
+            Self::Surface => SURFACE,
+            Self::Composed => COMPOSED,
+        }
+    }
+
+    /// The colour format of that resource, which the pipeline must be built for.
+    fn color_format(self, surface_format: wgpu::TextureFormat) -> wgpu::TextureFormat {
+        match self {
+            Self::Surface => surface_format,
+            Self::Composed => HDR_FORMAT,
+        }
+    }
+}
+
 /// The surface, imported into the graph rather than allocated by it.
 const SURFACE: ResourceId = ResourceId("surface");
 
@@ -358,9 +399,15 @@ pub struct Renderer {
     shadow_pipeline: wgpu::RenderPipeline,
     upscale_pipeline: wgpu::RenderPipeline,
     tonemap_pipeline: wgpu::RenderPipeline,
+    /// The same tone map built for `COMPOSED`, used while the panel is open.
+    tonemap_hdr_pipeline: wgpu::RenderPipeline,
     motion_pipeline: wgpu::RenderPipeline,
     motion_debug_pipeline: wgpu::RenderPipeline,
+    /// The same motion debug view built for `COMPOSED`.
+    motion_debug_hdr_pipeline: wgpu::RenderPipeline,
     depth_debug_pipeline: wgpu::RenderPipeline,
+    /// The same depth debug view built for `COMPOSED`.
+    depth_debug_hdr_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
     object_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
@@ -620,22 +667,44 @@ impl Renderer {
             HDR_FORMAT,
             &post_pipeline_layout,
         );
+        // Each final pass exists twice, once per target format: the panel writes `COMPOSED` in
+        // HDR and the closed panel writes the surface, and one pipeline cannot serve both.
+        let surface_target = FinalTarget::Surface.color_format(format);
+        let hdr_target = FinalTarget::Composed.color_format(format);
         let tonemap_pipeline = fullscreen(
             "thermik tonemap",
             "fs_tonemap",
-            format,
+            surface_target,
+            &post_pipeline_layout,
+        );
+        let tonemap_hdr_pipeline = fullscreen(
+            "thermik tonemap hdr",
+            "fs_tonemap",
+            hdr_target,
             &post_pipeline_layout,
         );
         let motion_debug_pipeline = fullscreen(
             "thermik motion debug",
             "fs_debug_motion",
-            format,
+            surface_target,
+            &post_pipeline_layout,
+        );
+        let motion_debug_hdr_pipeline = fullscreen(
+            "thermik motion debug hdr",
+            "fs_debug_motion",
+            hdr_target,
             &post_pipeline_layout,
         );
         let depth_debug_pipeline = fullscreen(
             "thermik depth debug",
             "fs_debug_depth",
-            format,
+            surface_target,
+            &depth_pipeline_layout,
+        );
+        let depth_debug_hdr_pipeline = fullscreen(
+            "thermik depth debug hdr",
+            "fs_debug_depth",
+            hdr_target,
             &depth_pipeline_layout,
         );
 
@@ -791,9 +860,12 @@ impl Renderer {
             shadow_pipeline,
             upscale_pipeline,
             tonemap_pipeline,
+            tonemap_hdr_pipeline,
             motion_pipeline,
             motion_debug_pipeline,
+            motion_debug_hdr_pipeline,
             depth_debug_pipeline,
+            depth_debug_hdr_pipeline,
             overlay_pipeline,
             object_layout,
             texture_layout,
@@ -1099,7 +1171,7 @@ impl Renderer {
             &self.post_buffer,
             &views[&DEPTH],
         );
-        let final_target = if overlay.is_some() { COMPOSED } else { SURFACE };
+        let final_target = FinalTarget::for_overlay(overlay.is_some());
         let overlay_bind = if overlay.is_some() {
             if self.overlay_resources.is_none() {
                 self.overlay_resources = Some(OverlayResources::new(&self.device, &self.queue));
@@ -1155,31 +1227,45 @@ impl Renderer {
                     draw_call_count += 1;
                 }
                 PassKind::Tonemap => {
+                    // The pipeline is chosen by the same value that chose the target: a pipeline
+                    // built for the surface cannot draw into `Rgba16Float` and vice versa.
+                    let pipeline = match final_target {
+                        FinalTarget::Surface => &self.tonemap_pipeline,
+                        FinalTarget::Composed => &self.tonemap_hdr_pipeline,
+                    };
                     self.encode_fullscreen(
                         &mut encoder,
                         "thermik tonemap",
-                        &self.tonemap_pipeline,
-                        &views[&final_target],
+                        pipeline,
+                        &views[&final_target.resource()],
                         &tonemap_bind,
                     );
                     draw_call_count += 1;
                 }
                 PassKind::DebugMotion => {
+                    let pipeline = match final_target {
+                        FinalTarget::Surface => &self.motion_debug_pipeline,
+                        FinalTarget::Composed => &self.motion_debug_hdr_pipeline,
+                    };
                     self.encode_fullscreen(
                         &mut encoder,
                         "thermik motion debug",
-                        &self.motion_debug_pipeline,
-                        &views[&final_target],
+                        pipeline,
+                        &views[&final_target.resource()],
                         &motion_debug_bind,
                     );
                     draw_call_count += 1;
                 }
                 PassKind::DebugDepth => {
+                    let pipeline = match final_target {
+                        FinalTarget::Surface => &self.depth_debug_pipeline,
+                        FinalTarget::Composed => &self.depth_debug_hdr_pipeline,
+                    };
                     self.encode_fullscreen(
                         &mut encoder,
                         "thermik depth debug",
-                        &self.depth_debug_pipeline,
-                        &views[&final_target],
+                        pipeline,
+                        &views[&final_target.resource()],
                         &depth_debug_bind,
                     );
                     draw_call_count += 1;
@@ -2635,5 +2721,47 @@ mod tests {
             ordered_names(DebugView::Depth, true).last(),
             Some(&"overlay")
         );
+    }
+
+    #[test]
+    fn the_last_image_pass_is_built_for_the_target_it_writes() {
+        // A real surface format: a pipeline built for it cannot draw into `COMPOSED`, which is
+        // exactly the mismatch that aborted the first frame with the panel open.
+        let surface = wgpu::TextureFormat::Bgra8UnormSrgb;
+        for (debug, overlay) in [
+            (DebugView::Off, false),
+            (DebugView::Off, true),
+            (DebugView::Motion, true),
+            (DebugView::Depth, true),
+        ] {
+            let target = FinalTarget::for_overlay(overlay);
+            let graph = frame_graph(debug, overlay, true);
+            let descs = transient_descs((640, 360), (1280, 720), overlay);
+            let order = graph
+                .order(&[SURFACE, SHADOW_MAP], &descs)
+                .expect("the graph is valid");
+            let image_pass = order
+                .iter()
+                .copied()
+                .find(|&index| {
+                    matches!(
+                        graph.pass(index).kind,
+                        PassKind::Tonemap | PassKind::DebugMotion | PassKind::DebugDepth
+                    )
+                })
+                .expect("every frame has one pass that produces the final image");
+            assert_eq!(graph.pass(image_pass).writes, &[target.resource()]);
+
+            let written = if target.resource() == SURFACE {
+                surface
+            } else {
+                descs[&target.resource()].format
+            };
+            assert_eq!(
+                target.color_format(surface),
+                written,
+                "overlay {overlay}, debug {debug:?}"
+            );
+        }
     }
 }
