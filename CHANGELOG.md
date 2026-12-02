@@ -14,6 +14,32 @@ commits since the previous tag, in terms of what a user can see — not in terms
 
 Nothing yet.
 
+## [0.5.1] - 2026-12-02
+
+### Fixed
+
+- The diagnostics panel aborted the application when it was switched on. With `THERMIK_OVERLAY=1`,
+  or `F3` in a running example, the first frame failed validation and the process exited with code
+  101: the tone map and both debug views were built only for the surface format, while the panel
+  sends that pass into the `Rgba16Float` target `COMPOSED`. Each of the three now has a variant
+  built for that target, and the target and the pipeline come from one value so they cannot
+  disagree. A test compares that choice with the format the graph allocates, which the graph test
+  alone could not see.
+- The benchmark counted frames that never reached the display, so a run whose window was not
+  presented reported the CPU loop as a frame time. An interval is now recorded only after a frame
+  is presented, the summary prints `presented N/M`, and a run that presented nothing says so
+  instead of printing a median.
+- Per-pass GPU timing could label a late readback with another frame's passes: the pass names were
+  cleared every frame while the single readback buffer was still in use. The names now travel with
+  the buffer they were written for, and three buffers can be in flight.
+
+### Changed
+
+- The overlay overhead row was measured again with the window presented: 1199 of 1200 frames in
+  each of six runs, median difference 0.01 ms. At 60 Hz both states sit on the refresh interval,
+  so that difference is the rounding of the interval rather than the panel's cost; the row records
+  what it shows and the earlier 0.07 against 0.08 ms figure is withdrawn as invalid.
+
 ## [0.5.0] - 2026-12-02
 
 ### Added

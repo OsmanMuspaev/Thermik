@@ -9,6 +9,13 @@ use thermik_diag::{FrameStats, TimingSource};
 /// The graph never has more passes than this, so one query set covers a frame.
 const MAX_TIMED_PASSES: u32 = 8;
 
+/// Readback buffers kept in flight at once.
+///
+/// One is not enough: frame N's copy can still be waiting for the GPU while frame N+1 is encoded.
+/// A frame that finds every buffer busy drops its timestamps, which is honest, instead of
+/// borrowing a buffer that still describes a different frame.
+const READBACK_SLOTS: usize = 3;
+
 /// Where a pass duration came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -25,23 +32,38 @@ enum Readback {
     Ready,
 }
 
+/// One readback buffer and the frame whose timestamps it holds.
+///
+/// The names travel with the buffer they were written for. Keeping them in one list and clearing
+/// it every frame is what applied one frame's names to another frame's data once the readback
+/// arrived late.
+struct Slot {
+    buffer: wgpu::Buffer,
+    state: Readback,
+    /// Pass names of the frame in this buffer, in the order the passes were encoded.
+    names: Vec<&'static str>,
+    /// When that frame started, so the warmup gate judges the frame that was measured.
+    elapsed: Duration,
+    /// The buffer was copied into and still needs `map_async` after submit.
+    needs_map: bool,
+}
+
 /// Measures each pass of one frame.
 ///
 /// Encoder-level timestamp writes need `TIMESTAMP_QUERY` and
 /// `TIMESTAMP_QUERY_INSIDE_ENCODERS`; an adapter with only `TIMESTAMP_QUERY` cannot write a
-/// query, so it gets CPU encode timings labelled as such instead.
+/// query, so it gets CPU encode timings labelled as such instead. The two sources never share a
+/// sample: a pass is recorded under the label of the measurement that produced it.
 pub(crate) struct PassTimer {
     mode: Mode,
     started: Instant,
     queries: Option<wgpu::QuerySet>,
     resolved: Option<wgpu::Buffer>,
-    readback: Option<wgpu::Buffer>,
-    readback_state: Readback,
-    /// A buffer was copied into this frame and still needs `map_async` after submit.
-    pending_map: bool,
+    slots: Vec<Slot>,
     period_ms: f64,
     query_index: u32,
-    pending_names: Vec<&'static str>,
+    /// Names of the passes encoded into the frame being built.
+    frame_names: Vec<&'static str>,
     cpu_mark: Option<Instant>,
 }
 
@@ -53,7 +75,7 @@ impl PassTimer {
         } else {
             Mode::CpuEncode
         };
-        let (queries, resolved, readback) = if gpu_timestamps {
+        let (queries, resolved, slots) = if gpu_timestamps {
             let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("thermik pass timestamps"),
                 ty: wgpu::QueryType::Timestamp,
@@ -66,38 +88,46 @@ impl PassTimer {
                 usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
-            let readback = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("thermik timestamp readback"),
-                size: byte_count,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            (Some(queries), Some(resolved), Some(readback))
+            let slots = (0..READBACK_SLOTS)
+                .map(|_| Slot {
+                    buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("thermik timestamp readback"),
+                        size: byte_count,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    }),
+                    state: Readback::Free,
+                    names: Vec::new(),
+                    elapsed: Duration::ZERO,
+                    needs_map: false,
+                })
+                .collect();
+            (Some(queries), Some(resolved), slots)
         } else {
-            (None, None, None)
+            (None, None, Vec::new())
         };
         Self {
             mode,
             started: Instant::now(),
             queries,
             resolved,
-            readback,
-            readback_state: Readback::Free,
-            pending_map: false,
+            slots,
             period_ms: f64::from(queue.get_timestamp_period()) / 1e6,
             query_index: 0,
-            pending_names: Vec::new(),
+            frame_names: Vec::new(),
             cpu_mark: None,
         }
     }
 
-    /// Collects a completed GPU readback and resets the per-frame state.
+    /// Collects every completed GPU readback and resets the per-frame state.
     pub(crate) fn begin_frame(&mut self, stats: &mut FrameStats) {
-        if matches!(self.readback_state, Readback::Ready) {
-            let buffer = self.readback.as_ref().expect("gpu mode has a readback");
-            if let Ok(view) = buffer.slice(..).get_mapped_range() {
-                let count = self.pending_names.len().min(MAX_TIMED_PASSES as usize);
-                for (index, name) in self.pending_names[..count].iter().enumerate() {
+        for slot in &mut self.slots {
+            if !matches!(slot.state, Readback::Ready) {
+                continue;
+            }
+            if let Ok(view) = slot.buffer.slice(..).get_mapped_range() {
+                let count = slot.names.len().min(MAX_TIMED_PASSES as usize);
+                for (index, name) in slot.names[..count].iter().enumerate() {
                     let offset = index * 16;
                     if offset + 16 > view.len() {
                         break;
@@ -109,24 +139,24 @@ impl PassTimer {
                     );
                     let ticks = end.saturating_sub(start);
                     stats.record_pass(
-                        self.started.elapsed(),
+                        slot.elapsed,
                         name,
                         TimingSource::GpuTimestamp,
                         Duration::from_secs_f64(ticks as f64 * self.period_ms / 1000.0),
                     );
                 }
                 drop(view);
-                buffer.unmap();
+                slot.buffer.unmap();
             }
-            self.readback_state = Readback::Free;
+            slot.state = Readback::Free;
         }
         self.query_index = 0;
-        self.pending_names.clear();
+        self.frame_names.clear();
     }
 
     /// Marks the start of one pass.
     pub(crate) fn begin_pass(&mut self, name: &'static str, encoder: &mut wgpu::CommandEncoder) {
-        self.pending_names.push(name);
+        self.frame_names.push(name);
         match self.mode {
             Mode::CpuEncode => self.cpu_mark = Some(Instant::now()),
             Mode::GpuTimestamp => {
@@ -141,7 +171,7 @@ impl PassTimer {
         match self.mode {
             Mode::CpuEncode => {
                 let duration = self.cpu_mark.expect("begin_pass ran").elapsed();
-                let name = *self.pending_names.last().expect("begin_pass ran");
+                let name = *self.frame_names.last().expect("begin_pass ran");
                 stats.record_pass(
                     self.started.elapsed(),
                     name,
@@ -157,25 +187,35 @@ impl PassTimer {
         }
     }
 
-    /// Copies the frame's timestamps into the readback buffer, if one is free.
+    /// Copies the frame's timestamps into a free readback buffer, together with their names.
     pub(crate) fn finish(&mut self, encoder: &mut wgpu::CommandEncoder) {
         if self.mode != Mode::GpuTimestamp || self.query_index == 0 {
             return;
         }
-        if !matches!(self.readback_state, Readback::Free) {
+        let names = std::mem::take(&mut self.frame_names);
+        let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|slot| matches!(slot.state, Readback::Free))
+        else {
+            // Every buffer still belongs to an earlier frame. The timestamps of this one are
+            // dropped rather than written over a buffer whose names would then be wrong.
             return;
-        }
+        };
         let queries = self.queries.as_ref().expect("gpu mode has a query set");
         let resolved = self
             .resolved
             .as_ref()
             .expect("gpu mode has a resolve buffer");
-        let readback = self.readback.as_ref().expect("gpu mode has a readback");
         let range = 0..self.query_index * 2;
+        // One resolve buffer serves every slot: submissions run in order, so this frame's copy
+        // completes before the next frame resolves into the same buffer.
         encoder.resolve_query_set(queries, range, resolved, 0);
-        encoder.copy_buffer_to_buffer(resolved, 0, readback, 0, self.query_index as u64 * 16);
-        self.readback_state = Readback::Pending(Arc::new(AtomicBool::new(false)));
-        self.pending_map = true;
+        encoder.copy_buffer_to_buffer(resolved, 0, &slot.buffer, 0, self.query_index as u64 * 16);
+        slot.names = names;
+        slot.elapsed = self.started.elapsed();
+        slot.state = Readback::Pending(Arc::new(AtomicBool::new(false)));
+        slot.needs_map = true;
     }
 
     /// Arms the readback after submit and polls without waiting for the GPU.
@@ -184,21 +224,25 @@ impl PassTimer {
             return;
         }
         let _ = device.poll(wgpu::PollType::Poll);
-        if let Readback::Pending(flag) = &self.readback_state {
-            if flag.load(Ordering::Acquire) {
-                self.readback_state = Readback::Ready;
+        for slot in &mut self.slots {
+            let mapped = match &slot.state {
+                Readback::Pending(flag) => flag.load(Ordering::Acquire),
+                _ => false,
+            };
+            if mapped {
+                slot.state = Readback::Ready;
             }
-        }
-        if self.pending_map {
-            self.pending_map = false;
-            if let Readback::Pending(flag) = &self.readback_state {
-                let flag = Arc::clone(flag);
-                let readback = self.readback.as_ref().expect("gpu mode has a readback");
-                readback.map_async(wgpu::MapMode::Read, .., move |result| {
-                    if result.is_ok() {
-                        flag.store(true, Ordering::Release);
-                    }
-                });
+            if slot.needs_map {
+                slot.needs_map = false;
+                if let Readback::Pending(flag) = &slot.state {
+                    let flag = Arc::clone(flag);
+                    // A failed map frees the buffer as well: reading it then records nothing,
+                    // which beats a slot that waits forever for a callback that will not come.
+                    slot.buffer
+                        .map_async(wgpu::MapMode::Read, .., move |_result| {
+                            flag.store(true, Ordering::Release);
+                        });
+                }
             }
         }
     }
