@@ -239,6 +239,11 @@ impl FrameStats {
         &self.counts
     }
 
+    /// Replaces one count while leaving the others untouched.
+    pub fn counts_mut(&mut self) -> &mut FrameCounts {
+        &mut self.counts
+    }
+
     /// Replaces the number of drawable objects per model name.
     ///
     /// The facade extracts these from the scene; the renderer never sees a model name.

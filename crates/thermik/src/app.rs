@@ -258,17 +258,17 @@ impl Running {
         mark = Instant::now();
         extract_into(&self.scene, &mut self.items);
         extract_lights(&self.scene, &mut self.sun, &mut self.points);
-        let frame = FrameData {
+        let frame = FrameData::new(
             view_projection,
             camera_position,
             near,
             far,
-            items: &self.items,
-            lights: Lights {
+            &self.items,
+            Lights {
                 sun: self.sun,
                 points: &self.points,
             },
-        };
+        );
         self.stats
             .record_stage(elapsed, FrameStage::Extract, mark.elapsed());
 

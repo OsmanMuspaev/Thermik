@@ -11,7 +11,6 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec2, Vec3};
 use thermik_core::{Aabb, MaterialData, MaterialId, MeshData, MeshId, TextureData, Vertex};
-use thermik_diag::FrameCounts;
 use thermik_diag::FrameStats;
 use wgpu::rwh::{HasDisplayHandle, HasWindowHandle};
 use wgpu::util::DeviceExt;
@@ -193,6 +192,21 @@ pub struct DrawItem {
     pub layer: i16,
 }
 
+/// One instance draw: identical mesh, material and layer in a single call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrawBatch {
+    /// Geometry shared by every instance.
+    pub mesh: MeshId,
+    /// Material shared by every instance.
+    pub material: MaterialId,
+    /// Draw layer, preserved from the extracted items.
+    pub layer: i16,
+    /// Index of the first item in [`FrameData::items`].
+    pub first: u32,
+    /// Number of consecutive items drawn by this call.
+    pub instance_count: u32,
+}
+
 /// One directional light, extracted from the scene.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DirectionalLightItem {
@@ -235,10 +249,45 @@ pub struct FrameData<'a> {
     pub near: f32,
     /// Far plane of the camera, used to linearize depth in the debug view.
     pub far: f32,
-    /// Objects to draw, in any order; the renderer sorts them by layer.
+    /// Objects to draw, in layer order; batch indices refer to this slice.
     pub items: &'a [DrawItem],
+    /// Instance draws over `items`, also in layer order.
+    pub batches: Vec<DrawBatch>,
     /// Lights that reach the frame.
     pub lights: Lights<'a>,
+}
+
+impl<'a> FrameData<'a> {
+    /// A frame with one batch per item, for callers below the public facade.
+    pub fn new(
+        view_projection: Mat4,
+        camera_position: Vec3,
+        near: f32,
+        far: f32,
+        items: &'a [DrawItem],
+        lights: Lights<'a>,
+    ) -> Self {
+        let batches = items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| DrawBatch {
+                mesh: item.mesh,
+                material: item.material,
+                layer: item.layer,
+                first: index as u32,
+                instance_count: 1,
+            })
+            .collect();
+        Self {
+            view_projection,
+            camera_position,
+            near,
+            far,
+            items,
+            batches,
+            lights,
+        }
+    }
 }
 
 /// What happened to a frame the renderer was asked to draw.
@@ -407,6 +456,8 @@ pub struct Renderer {
     scale: f32,
     /// Size of the scene targets, after `scale` and rounding.
     render_size: (u32, u32),
+    /// Side length of the directional shadow map, in texels.
+    shadow_size: u32,
     scene_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     upscale_pipeline: wgpu::RenderPipeline,
@@ -426,13 +477,16 @@ pub struct Renderer {
     post_layout: wgpu::BindGroupLayout,
     depth_layout: wgpu::BindGroupLayout,
     overlay_layout: wgpu::BindGroupLayout,
+    shadow_layout: wgpu::BindGroupLayout,
     shadow_bind_group: wgpu::BindGroup,
     frame_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
-    object_buffer: wgpu::Buffer,
-    object_bind_group: wgpu::BindGroup,
-    object_capacity: u32,
-    object_stride: u32,
+    batch_buffer: wgpu::Buffer,
+    batch_bind_group: wgpu::BindGroup,
+    batch_capacity: u32,
+    batch_stride: u32,
+    instance_buffer: wgpu::Buffer,
+    instance_capacity: u32,
     shadow_map: ShadowMap,
     pool: TransientPool,
     sampler: wgpu::Sampler,
@@ -543,7 +597,33 @@ impl Renderer {
         surface.configure(&device, &config);
 
         let frame_layout = buffer_layout(&device, "thermik frame", false);
-        let object_layout = buffer_layout(&device, "thermik object", true);
+        let object_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("thermik instance"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                // The per-instance matrices stay in a storage buffer: one draw call reads all
+                // of them with `instance_index`, keyed by the entity id that owns each history.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
         let texture_layout = texture_layout(&device);
         let shadow_layout = shadow_layout(&device);
         let post_layout = post_layout(&device);
@@ -820,14 +900,17 @@ impl Renderer {
             }],
         });
 
-        // One object slot is enough for an empty frame and avoids a zero-sized buffer.
-        let object_capacity = 1;
-        let object_stride = align_up(
-            size_of::<ObjectUniforms>() as u32,
+        // One slot of each kind is enough for an empty frame and avoids zero-sized buffers.
+        let batch_capacity = 1;
+        let batch_stride = align_up(
+            size_of::<BatchUniforms>() as u32,
             device.limits().min_uniform_buffer_offset_alignment,
         );
-        let object_buffer = object_buffer(&device, object_stride, object_capacity);
-        let object_bind_group = object_bind_group(&device, &object_layout, &object_buffer);
+        let batch_buffer = batch_buffer(&device, batch_stride, batch_capacity);
+        let instance_capacity = 1;
+        let instance_buffer = instance_buffer(&device, instance_capacity);
+        let batch_bind_group =
+            batch_bind_group(&device, &object_layout, &batch_buffer, &instance_buffer);
 
         let post_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("thermik post uniforms"),
@@ -836,7 +919,7 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
-        let shadow_map = ShadowMap::new(&device);
+        let shadow_map = ShadowMap::new(&device, SHADOW_MAP_SIZE);
         let shadow_bind_group = shadow_bind_group(&device, &shadow_layout, &shadow_map.view);
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -867,6 +950,7 @@ impl Renderer {
             config,
             scale,
             render_size,
+            shadow_size: SHADOW_MAP_SIZE,
             debug,
             scene_pipeline,
             shadow_pipeline,
@@ -884,13 +968,16 @@ impl Renderer {
             post_layout,
             depth_layout,
             overlay_layout,
+            shadow_layout,
             shadow_bind_group,
             frame_buffer,
             frame_bind_group,
-            object_buffer,
-            object_bind_group,
-            object_capacity,
-            object_stride,
+            batch_buffer,
+            batch_bind_group,
+            batch_capacity,
+            batch_stride,
+            instance_buffer,
+            instance_capacity,
             shadow_map,
             pool: TransientPool::new(),
             sampler,
@@ -930,6 +1017,49 @@ impl Renderer {
         self.surface.configure(&self.device, &self.config);
         // The old history belongs to a different frame size: reprojecting into it would produce
         // vectors with no relation to the pixels they land on.
+        self.reset_history();
+    }
+
+    /// Changes the render scale without reconfiguring the surface.
+    ///
+    /// Transient targets are pooled by size, so switching between the discrete quality scales
+    /// reuses textures instead of allocating them every frame.
+    pub fn set_scale(&mut self, scale: f32) {
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        let scale = scale.clamp(0.1, 2.0);
+        if (self.scale - scale).abs() < 1e-6 {
+            return;
+        }
+        self.scale = scale;
+        self.render_size = scaled_size(self.config.width, self.config.height, scale);
+        self.reset_history();
+    }
+
+    /// Resizes the directional shadow map to the automatic budget.
+    pub fn set_shadow_size(&mut self, size: u32) {
+        let size = size.clamp(256, 4096);
+        if self.shadow_size == size {
+            return;
+        }
+        self.shadow_size = size;
+        self.shadow_map = ShadowMap::new(&self.device, size);
+        self.shadow_bind_group =
+            shadow_bind_group(&self.device, &self.shadow_layout, &self.shadow_map.view);
+    }
+
+    /// Current render scale.
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Current shadow-map side length, in texels.
+    pub fn shadow_size(&self) -> u32 {
+        self.shadow_size
+    }
+
+    fn reset_history(&mut self) {
         self.history.clear();
         self.previous_view_projection = None;
         self.frame_index = 0;
@@ -1053,15 +1183,18 @@ impl Renderer {
         }
         self.timer.begin_frame(stats);
 
-        let order = draw_order(frame.items);
-        self.ensure_object_capacity(order.len());
+        self.ensure_batch_capacity(frame.batches.len());
+        self.ensure_instance_capacity(frame.items.len());
 
         // The shadow camera is fitted to what is drawn this frame, so it follows the scene
         // instead of a guessed box.
-        let light_space = frame
-            .lights
-            .sun
-            .map(|sun| fit_light_space(scene_bounds(&order, &self.meshes), sun.direction));
+        let light_space = frame.lights.sun.map(|sun| {
+            fit_light_space(
+                scene_bounds(frame.items, &self.meshes),
+                sun.direction,
+                self.shadow_size,
+            )
+        });
 
         // The scene draws through the jittered matrix; motion reprojects through the plain one,
         // so the sub-pixel shift can never be mistaken for movement.
@@ -1081,25 +1214,35 @@ impl Renderer {
                 previous_view_projection,
             )),
         );
-        for (index, item) in order.iter().enumerate() {
+        // Material factors are per batch; matrices are per item, including each instance's
+        // previous model. The entity id is only a history key, never a batching key.
+        for (index, batch) in frame.batches.iter().enumerate() {
             let material = self
                 .materials
-                .get(&item.material)
-                .ok_or(RenderError::MissingMaterial(item.material))?;
+                .get(&batch.material)
+                .ok_or(RenderError::MissingMaterial(batch.material))?;
+            let uniforms = BatchUniforms {
+                base_color: material.base_color,
+                factors: [material.metallic, material.roughness, 0.0, 0.0],
+                first_instance: [batch.first, 0, 0, 0],
+            };
+            let offset = index as u64 * u64::from(self.batch_stride);
+            self.queue
+                .write_buffer(&self.batch_buffer, offset, bytemuck::bytes_of(&uniforms));
+        }
+        for (index, item) in frame.items.iter().enumerate() {
             let previous_model = match self.history.get(&item.id) {
                 Some((seen, model)) if *seen + 1 == self.frame_index => *model,
                 _ => item.transform,
             };
-            let uniforms = ObjectUniforms {
+            let instance = InstanceData {
                 model: item.transform.to_cols_array_2d(),
                 normal: normal_matrix_uniform(item.transform),
-                base_color: material.base_color,
-                factors: [material.metallic, material.roughness, 0.0, 0.0],
                 previous_model: previous_model.to_cols_array_2d(),
             };
-            let offset = index as u64 * self.object_stride as u64;
+            let offset = index as u64 * instance_stride();
             self.queue
-                .write_buffer(&self.object_buffer, offset, bytemuck::bytes_of(&uniforms));
+                .write_buffer(&self.instance_buffer, offset, bytemuck::bytes_of(&instance));
         }
 
         let frame_texture = match self.surface.get_current_texture() {
@@ -1219,16 +1362,16 @@ impl Renderer {
             self.timer.begin_pass(pass.name, &mut encoder);
             match pass.kind {
                 PassKind::Shadow => {
-                    self.encode_shadow(&mut encoder, &order);
-                    draw_call_count += order.len();
+                    self.encode_shadow(&mut encoder, frame);
+                    draw_call_count += frame.batches.len();
                 }
                 PassKind::Scene => {
-                    self.encode_scene(&mut encoder, &views[&HDR], &views[&DEPTH], &order);
-                    draw_call_count += order.len();
+                    self.encode_scene(&mut encoder, &views[&HDR], &views[&DEPTH], frame);
+                    draw_call_count += frame.batches.len();
                 }
                 PassKind::Motion => {
-                    self.encode_motion(&mut encoder, &views[&MOTION], &views[&DEPTH], &order);
-                    draw_call_count += order.len();
+                    self.encode_motion(&mut encoder, &views[&MOTION], &views[&DEPTH], frame);
+                    draw_call_count += frame.batches.len();
                 }
                 PassKind::Upscale => {
                     self.encode_fullscreen(
@@ -1311,24 +1454,26 @@ impl Renderer {
         self.timer.after_submit(&self.device);
         self.queue.present(frame_texture);
 
-        let triangle_count = order
+        let triangle_count = frame
+            .items
             .iter()
             .filter_map(|item| self.meshes.get(&item.mesh))
             .map(|mesh| mesh.index_count as usize / 3)
             .sum();
-        stats.set_counts(FrameCounts {
-            draw_call_count,
-            object_count: order.len(),
-            triangle_count,
-            point_light_count: frame.lights.points.len().min(MAX_POINT_LIGHTS),
-            frame_scale: self.scale,
-            render_width: self.render_size.0,
-            render_height: self.render_size.1,
-            output_width: self.config.width,
-            output_height: self.config.height,
-        });
+        {
+            let counts = stats.counts_mut();
+            counts.draw_call_count = draw_call_count;
+            counts.object_count = frame.items.len();
+            counts.triangle_count = triangle_count;
+            counts.point_light_count = frame.lights.points.len().min(MAX_POINT_LIGHTS);
+            counts.frame_scale = self.scale;
+            counts.render_width = self.render_size.0;
+            counts.render_height = self.render_size.1;
+            counts.output_width = self.config.width;
+            counts.output_height = self.config.height;
+        }
 
-        for item in &order {
+        for item in frame.items {
             self.history
                 .insert(item.id, (self.frame_index, item.transform));
         }
@@ -1338,7 +1483,7 @@ impl Renderer {
         Ok(FrameOutcome::Presented)
     }
 
-    fn encode_shadow(&self, encoder: &mut wgpu::CommandEncoder, order: &[&DrawItem]) {
+    fn encode_shadow(&self, encoder: &mut wgpu::CommandEncoder, frame: &FrameData<'_>) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("thermik shadow pass"),
             color_attachments: &[],
@@ -1357,15 +1502,15 @@ impl Renderer {
 
         pass.set_pipeline(&self.shadow_pipeline);
         pass.set_bind_group(0, &self.frame_bind_group, &[]);
-        for (index, item) in order.iter().enumerate() {
-            let Some(mesh) = self.meshes.get(&item.mesh) else {
+        for (index, batch) in frame.batches.iter().enumerate() {
+            let Some(mesh) = self.meshes.get(&batch.mesh) else {
                 continue;
             };
-            let offset = index as u32 * self.object_stride;
-            pass.set_bind_group(1, &self.object_bind_group, &[offset]);
+            let offset = index as u32 * self.batch_stride;
+            pass.set_bind_group(1, &self.batch_bind_group, &[offset]);
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            pass.draw_indexed(0..mesh.index_count, 0, 0..batch.instance_count);
         }
     }
 
@@ -1374,7 +1519,7 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         color: &wgpu::TextureView,
         depth: &wgpu::TextureView,
-        order: &[&DrawItem],
+        frame: &FrameData<'_>,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("thermik main pass"),
@@ -1405,19 +1550,19 @@ impl Renderer {
         pass.set_pipeline(&self.scene_pipeline);
         pass.set_bind_group(0, &self.frame_bind_group, &[]);
         pass.set_bind_group(3, &self.shadow_bind_group, &[]);
-        for (index, item) in order.iter().enumerate() {
+        for (index, batch) in frame.batches.iter().enumerate() {
             let (Some(mesh), Some(material)) = (
-                self.meshes.get(&item.mesh),
-                self.materials.get(&item.material),
+                self.meshes.get(&batch.mesh),
+                self.materials.get(&batch.material),
             ) else {
                 continue;
             };
-            let offset = index as u32 * self.object_stride;
-            pass.set_bind_group(1, &self.object_bind_group, &[offset]);
+            let offset = index as u32 * self.batch_stride;
+            pass.set_bind_group(1, &self.batch_bind_group, &[offset]);
             pass.set_bind_group(2, &material.bind_group, &[]);
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            pass.draw_indexed(0..mesh.index_count, 0, 0..batch.instance_count);
         }
     }
 
@@ -1426,7 +1571,7 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         color: &wgpu::TextureView,
         depth: &wgpu::TextureView,
-        order: &[&DrawItem],
+        frame: &FrameData<'_>,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("thermik motion pass"),
@@ -1454,15 +1599,15 @@ impl Renderer {
 
         pass.set_pipeline(&self.motion_pipeline);
         pass.set_bind_group(0, &self.frame_bind_group, &[]);
-        for (index, item) in order.iter().enumerate() {
-            let Some(mesh) = self.meshes.get(&item.mesh) else {
+        for (index, batch) in frame.batches.iter().enumerate() {
+            let Some(mesh) = self.meshes.get(&batch.mesh) else {
                 continue;
             };
-            let offset = index as u32 * self.object_stride;
-            pass.set_bind_group(1, &self.object_bind_group, &[offset]);
+            let offset = index as u32 * self.batch_stride;
+            pass.set_bind_group(1, &self.batch_bind_group, &[offset]);
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            pass.draw_indexed(0..mesh.index_count, 0, 0..batch.instance_count);
         }
     }
 
@@ -1495,15 +1640,34 @@ impl Renderer {
         pass.draw(0..3, 0..1);
     }
 
-    fn ensure_object_capacity(&mut self, count: usize) {
+    fn ensure_batch_capacity(&mut self, count: usize) {
         let needed = count.max(1) as u32;
-        if needed <= self.object_capacity {
+        if needed <= self.batch_capacity {
             return;
         }
-        self.object_capacity = needed;
-        self.object_buffer = object_buffer(&self.device, self.object_stride, needed);
-        self.object_bind_group =
-            object_bind_group(&self.device, &self.object_layout, &self.object_buffer);
+        self.batch_capacity = needed;
+        self.batch_buffer = batch_buffer(&self.device, self.batch_stride, needed);
+        self.batch_bind_group = batch_bind_group(
+            &self.device,
+            &self.object_layout,
+            &self.batch_buffer,
+            &self.instance_buffer,
+        );
+    }
+
+    fn ensure_instance_capacity(&mut self, count: usize) {
+        let needed = count.max(1) as u32;
+        if needed <= self.instance_capacity {
+            return;
+        }
+        self.instance_capacity = needed;
+        self.instance_buffer = instance_buffer(&self.device, needed);
+        self.batch_bind_group = batch_bind_group(
+            &self.device,
+            &self.object_layout,
+            &self.batch_buffer,
+            &self.instance_buffer,
+        );
     }
 }
 
@@ -1707,13 +1871,6 @@ fn configured_debug() -> DebugView {
 fn scaled_size(width: u32, height: u32, scale: f32) -> (u32, u32) {
     let scaled = |value: u32| ((value as f32 * scale).round() as u32).max(1);
     (scaled(width), scaled(height))
-}
-
-/// Sorts draw items by layer, keeping the extraction order within a layer.
-fn draw_order(items: &[DrawItem]) -> Vec<&DrawItem> {
-    let mut ordered: Vec<&DrawItem> = items.iter().collect();
-    ordered.sort_by_key(|item| item.layer);
-    ordered
 }
 
 fn buffer_layout(
@@ -2014,7 +2171,7 @@ fn depth_bind_group(
     })
 }
 
-fn object_buffer(device: &wgpu::Device, stride: u32, capacity: u32) -> wgpu::Buffer {
+fn batch_buffer(device: &wgpu::Device, stride: u32, capacity: u32) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("thermik object uniforms"),
         size: stride as wgpu::BufferAddress * capacity as wgpu::BufferAddress,
@@ -2023,23 +2180,43 @@ fn object_buffer(device: &wgpu::Device, stride: u32, capacity: u32) -> wgpu::Buf
     })
 }
 
-fn object_bind_group(
+fn batch_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-    buffer: &wgpu::Buffer,
+    batch_buffer: &wgpu::Buffer,
+    instance_buffer: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("thermik object uniforms"),
+        label: Some("thermik instance data"),
         layout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer,
-                offset: 0,
-                size: wgpu::BufferSize::new(size_of::<ObjectUniforms>() as u64),
-            }),
-        }],
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: batch_buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(size_of::<BatchUniforms>() as u64),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: instance_buffer.as_entire_binding(),
+            },
+        ],
     })
+}
+
+fn instance_buffer(device: &wgpu::Device, capacity: u32) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("thermik instance matrices"),
+        size: instance_stride() * u64::from(capacity),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn instance_stride() -> u64 {
+    size_of::<InstanceData>() as u64
 }
 
 fn align_up(value: u32, alignment: u32) -> u32 {
@@ -2179,18 +2356,25 @@ fn post_uniforms(width: u32, height: u32, near: f32, far: f32) -> PostUniforms {
     }
 }
 
-/// The per-object uniforms the vertex and fragment shaders read.
+/// Material factors and the instance-buffer offset for one draw call.
 ///
-/// The normal matrix is a 3 by 3 matrix stored as three 16-byte columns, the stride WGSL uses in
-/// the uniform address space.
+/// The four-word index keeps the uniform struct 16-byte aligned for WGSL; only `.x` is used.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct ObjectUniforms {
-    model: [[f32; 4]; 4],
-    normal: [[f32; 4]; 3],
+struct BatchUniforms {
     base_color: [f32; 4],
     /// Metallic and roughness factors from the material; the last two are padding.
     factors: [f32; 4],
+    first_instance: [u32; 4],
+}
+
+/// Matrices of one extracted object, read by the vertex stage through `instance_index`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct InstanceData {
+    model: [[f32; 4]; 4],
+    /// A 3 by 3 normal matrix stored as three 16-byte columns, as WGSL lays it out.
+    normal: [[f32; 4]; 3],
     /// The model matrix of the previous frame, or the current one when the object is new.
     previous_model: [[f32; 4]; 4],
 }
@@ -2232,7 +2416,7 @@ struct LightSpace {
 ///
 /// The bounds come from the extracted objects, not from a constant: a fixed box either clips the
 /// shadow of a large scene or spends most of the map on empty space.
-fn fit_light_space(bounds: Aabb, direction: Vec3) -> LightSpace {
+fn fit_light_space(bounds: Aabb, direction: Vec3, shadow_size: u32) -> LightSpace {
     let center = (bounds.min + bounds.max) * 0.5;
     let radius = ((bounds.max - bounds.min) * 0.5).length().max(0.001);
     let direction = direction.try_normalize().unwrap_or(Vec3::NEG_Y);
@@ -2288,12 +2472,12 @@ fn fit_light_space(bounds: Aabb, direction: Vec3) -> LightSpace {
 
     LightSpace {
         view_projection: projection * view,
-        texel_world: 2.0 * half / SHADOW_MAP_SIZE as f32,
+        texel_world: 2.0 * half / shadow_size as f32,
     }
 }
 
 /// The world box around everything that will be drawn.
-fn scene_bounds(items: &[&DrawItem], meshes: &HashMap<MeshId, GpuMesh>) -> Aabb {
+fn scene_bounds(items: &[DrawItem], meshes: &HashMap<MeshId, GpuMesh>) -> Aabb {
     let mut bounds = Aabb::EMPTY;
     for item in items {
         if let Some(mesh) = meshes.get(&item.mesh) {
@@ -2326,12 +2510,12 @@ struct ShadowMap {
 }
 
 impl ShadowMap {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, size: u32) -> Self {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("thermik shadow"),
             size: wgpu::Extent3d {
-                width: SHADOW_MAP_SIZE,
-                height: SHADOW_MAP_SIZE,
+                width: size,
+                height: size,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -2365,19 +2549,24 @@ mod tests {
     }
 
     #[test]
-    fn draw_items_are_ordered_by_layer() {
-        let items = [item(1, 2), item(2, 0), item(3, 1), item(4, 0)];
-        let ordered = draw_order(&items);
-        let layers: Vec<i16> = ordered.iter().map(|item| item.layer).collect();
-        assert_eq!(layers, vec![0, 0, 1, 2]);
+    fn a_frame_without_a_plan_has_one_batch_per_item() {
+        let items = [item(1, 0), item(2, 0), item(3, 1)];
+        let lights = Lights {
+            sun: None,
+            points: &[],
+        };
+        let frame = FrameData::new(Mat4::IDENTITY, Vec3::ZERO, 0.1, 100.0, &items, lights);
+
+        assert_eq!(frame.batches.len(), 3);
+        assert_eq!(frame.batches[0].first, 0);
+        assert_eq!(frame.batches[0].instance_count, 1);
+        assert_eq!(frame.batches[2].layer, 1);
     }
 
     #[test]
-    fn items_in_one_layer_keep_their_order() {
-        let items = [item(1, 0), item(2, 0), item(3, 0)];
-        let ordered = draw_order(&items);
-        let meshes: Vec<u32> = ordered.iter().map(|item| item.mesh.0).collect();
-        assert_eq!(meshes, vec![1, 2, 3]);
+    fn instance_data_has_the_stride_the_shader_expects() {
+        assert_eq!(size_of::<InstanceData>(), 176);
+        assert_eq!(size_of::<BatchUniforms>(), 48);
     }
 
     #[test]
@@ -2408,7 +2597,7 @@ mod tests {
             min: Vec3::new(-2.0, 0.0, -3.0),
             max: Vec3::new(4.0, 5.0, 1.0),
         };
-        let space = fit_light_space(bounds, Vec3::new(-0.4, -1.0, -0.3));
+        let space = fit_light_space(bounds, Vec3::new(-0.4, -1.0, -0.3), SHADOW_MAP_SIZE);
 
         for index in 0..8 {
             let corner = Vec3::new(
@@ -2446,6 +2635,7 @@ mod tests {
                 max: point,
             },
             Vec3::NEG_Y,
+            SHADOW_MAP_SIZE,
         );
         assert!(space
             .view_projection
