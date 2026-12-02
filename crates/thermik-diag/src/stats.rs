@@ -1,5 +1,6 @@
 //! Per-frame measurements, kept per application instance.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 /// Durations kept for one measurement: two seconds at 60 Hz.
@@ -178,6 +179,7 @@ pub struct FrameStats {
     passes: Vec<PassTiming>,
     frame_time: SampleWindow,
     counts: FrameCounts,
+    model_counts: HashMap<String, usize>,
 }
 
 impl FrameStats {
@@ -235,6 +237,18 @@ impl FrameStats {
     /// Counts of the most recent frame.
     pub fn counts(&self) -> &FrameCounts {
         &self.counts
+    }
+
+    /// Replaces the number of drawable objects per model name.
+    ///
+    /// The facade extracts these from the scene; the renderer never sees a model name.
+    pub fn set_model_counts(&mut self, counts: HashMap<String, usize>) {
+        self.model_counts = counts;
+    }
+
+    /// Drawable objects per model name in the most recent frame.
+    pub fn model_counts(&self) -> &HashMap<String, usize> {
+        &self.model_counts
     }
 
     /// Full frame intervals after warmup.
