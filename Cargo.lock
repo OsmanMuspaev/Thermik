@@ -2188,6 +2188,7 @@ dependencies = [
  "glam 0.33.12",
  "pollster",
  "thermik-core",
+ "thermik-diag",
  "thermik-platform",
  "wgpu",
 ]
