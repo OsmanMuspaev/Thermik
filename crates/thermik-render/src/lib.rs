@@ -9,6 +9,7 @@ mod graph;
 mod jitter;
 mod renderer;
 mod texture;
+mod timing;
 
 pub use graph::GraphError;
 pub use renderer::{

@@ -11,6 +11,8 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec2, Vec3};
 use thermik_core::{MaterialData, MaterialId, MeshData, MeshId, TextureData, Vertex};
+use thermik_diag::FrameCounts;
+use thermik_diag::FrameStats;
 use wgpu::rwh::{HasDisplayHandle, HasWindowHandle};
 use wgpu::util::DeviceExt;
 
@@ -19,6 +21,7 @@ use crate::graph::{
 };
 use crate::jitter::{self, JITTER_SAMPLES};
 use crate::texture;
+use crate::timing::PassTimer;
 
 /// The shader that shades geometry and fills the shadow map.
 const SCENE_SHADER: &str = include_str!("scene.wgsl");
@@ -341,6 +344,8 @@ pub struct Renderer {
     jitter_index: u32,
     /// The diagnostic view selected by `THERMIK_DEBUG`.
     debug: DebugView,
+    /// Per-pass durations, from GPU timestamps or from CPU encode time.
+    timer: PassTimer,
 }
 
 impl Renderer {
@@ -370,11 +375,21 @@ impl Renderer {
             .await
             .map_err(RendererError::Adapter)?;
 
-        // A feature is requested when a pass needs it, not in advance.
+        // Encoder-level timestamp writes need both features. An adapter that only advertises
+        // TIMESTAMP_QUERY cannot write a query at all, so asking for it alone would fail on the
+        // first frame without buying a single measurement.
+        let timestamp_features =
+            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        let gpu_timestamps = adapter.features().contains(timestamp_features);
+        let required_features = if gpu_timestamps {
+            timestamp_features
+        } else {
+            wgpu::Features::empty()
+        };
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("thermik"),
-                required_features: wgpu::Features::empty(),
+                required_features,
                 required_limits: wgpu::Limits::default(),
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 memory_hints: wgpu::MemoryHints::default(),
@@ -676,6 +691,7 @@ impl Renderer {
             > { instance.create_surface(factory_window.clone()) },
         );
 
+        let timer = PassTimer::new(&device, &queue, gpu_timestamps);
         Ok(Self {
             instance,
             surface,
@@ -714,6 +730,7 @@ impl Renderer {
             frame_index: 0,
             previous_view_projection: None,
             jitter_index: 0,
+            timer,
         })
     }
 
@@ -838,11 +855,16 @@ impl Renderer {
         );
     }
 
-    /// Draws and presents one frame.
-    pub fn render(&mut self, frame: &FrameData<'_>) -> Result<(), RenderError> {
+    /// Draws and presents one frame, recording its pass timings into `stats`.
+    pub fn render(
+        &mut self,
+        frame: &FrameData<'_>,
+        stats: &mut FrameStats,
+    ) -> Result<(), RenderError> {
         if self.config.width == 0 || self.config.height == 0 {
             return Ok(());
         }
+        self.timer.begin_frame(stats);
 
         let order = draw_order(frame.items);
         self.ensure_object_capacity(order.len());
@@ -1043,49 +1065,87 @@ impl Renderer {
                 label: Some("thermik frame"),
             });
 
+        let mut draw_call_count = 0usize;
         for index in ordered {
             let pass = graph.pass(index);
+            self.timer.begin_pass(pass.name, &mut encoder);
             match pass.kind {
-                PassKind::Shadow => self.encode_shadow(&mut encoder, &order),
+                PassKind::Shadow => {
+                    self.encode_shadow(&mut encoder, &order);
+                    draw_call_count += order.len();
+                }
                 PassKind::Scene => {
-                    self.encode_scene(&mut encoder, &views[&HDR], &views[&DEPTH], &order)
+                    self.encode_scene(&mut encoder, &views[&HDR], &views[&DEPTH], &order);
+                    draw_call_count += order.len();
                 }
                 PassKind::Motion => {
-                    self.encode_motion(&mut encoder, &views[&MOTION], &views[&DEPTH], &order)
+                    self.encode_motion(&mut encoder, &views[&MOTION], &views[&DEPTH], &order);
+                    draw_call_count += order.len();
                 }
-                PassKind::Upscale => self.encode_fullscreen(
-                    &mut encoder,
-                    "thermik upscale",
-                    &self.upscale_pipeline,
-                    &views[&UPSCALED],
-                    &upscale_bind,
-                ),
-                PassKind::Tonemap => self.encode_fullscreen(
-                    &mut encoder,
-                    "thermik tonemap",
-                    &self.tonemap_pipeline,
-                    &views[&SURFACE],
-                    &tonemap_bind,
-                ),
-                PassKind::DebugMotion => self.encode_fullscreen(
-                    &mut encoder,
-                    "thermik motion debug",
-                    &self.motion_debug_pipeline,
-                    &views[&SURFACE],
-                    &motion_debug_bind,
-                ),
-                PassKind::DebugDepth => self.encode_fullscreen(
-                    &mut encoder,
-                    "thermik depth debug",
-                    &self.depth_debug_pipeline,
-                    &views[&SURFACE],
-                    &depth_debug_bind,
-                ),
+                PassKind::Upscale => {
+                    self.encode_fullscreen(
+                        &mut encoder,
+                        "thermik upscale",
+                        &self.upscale_pipeline,
+                        &views[&UPSCALED],
+                        &upscale_bind,
+                    );
+                    draw_call_count += 1;
+                }
+                PassKind::Tonemap => {
+                    self.encode_fullscreen(
+                        &mut encoder,
+                        "thermik tonemap",
+                        &self.tonemap_pipeline,
+                        &views[&SURFACE],
+                        &tonemap_bind,
+                    );
+                    draw_call_count += 1;
+                }
+                PassKind::DebugMotion => {
+                    self.encode_fullscreen(
+                        &mut encoder,
+                        "thermik motion debug",
+                        &self.motion_debug_pipeline,
+                        &views[&SURFACE],
+                        &motion_debug_bind,
+                    );
+                    draw_call_count += 1;
+                }
+                PassKind::DebugDepth => {
+                    self.encode_fullscreen(
+                        &mut encoder,
+                        "thermik depth debug",
+                        &self.depth_debug_pipeline,
+                        &views[&SURFACE],
+                        &depth_debug_bind,
+                    );
+                    draw_call_count += 1;
+                }
             }
+            self.timer.end_pass(stats, &mut encoder);
         }
-
+        self.timer.finish(&mut encoder);
         self.queue.submit(Some(encoder.finish()));
+        self.timer.after_submit(&self.device);
         self.queue.present(frame_texture);
+
+        let triangle_count = order
+            .iter()
+            .filter_map(|item| self.meshes.get(&item.mesh))
+            .map(|mesh| mesh.index_count as usize / 3)
+            .sum();
+        stats.set_counts(FrameCounts {
+            draw_call_count,
+            object_count: order.len(),
+            triangle_count,
+            point_light_count: frame.lights.points.len().min(MAX_POINT_LIGHTS),
+            frame_scale: self.scale,
+            render_width: self.render_size.0,
+            render_height: self.render_size.1,
+            output_width: self.config.width,
+            output_height: self.config.height,
+        });
 
         for item in &order {
             self.history

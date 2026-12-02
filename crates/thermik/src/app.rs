@@ -260,7 +260,7 @@ impl Running {
             .record_stage(elapsed, FrameStage::Extract, mark.elapsed());
 
         mark = Instant::now();
-        let rendered = self.renderer.render(&frame);
+        let rendered = self.renderer.render(&frame, &mut self.stats);
         self.stats
             .record_stage(elapsed, FrameStage::Render, mark.elapsed());
         if let Err(error) = rendered {
