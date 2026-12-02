@@ -6,16 +6,19 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use thermik_assets::Assets;
+use thermik_auto::{QualityController, TuningSettings, DEFAULT_TARGET_FPS};
 use thermik_core::{
-    DirectionalLight, DrawLayer, GlobalTransform, MeshInstance, ModelName, PointLight, Scene, Time,
+    Aabb, AutoLod, DirectionalLight, DrawLayer, GlobalTransform, MeshId, MeshInstance, ModelName,
+    PointLight, Scene, Time,
 };
-use thermik_diag::{FrameStage, FrameStats};
+use thermik_diag::{Decision, FrameStage, FrameStats};
 use thermik_platform::{Control, Event, KeyCode, MouseButton, RunError, Window, WindowOptions};
 use thermik_render::{
-    DirectionalLightItem, DrawItem, FrameData, FrameOutcome, Lights, PointLightItem, Renderer,
-    MAX_POINT_LIGHTS,
+    DirectionalLightItem, DrawBatch, DrawItem, FrameData, FrameOutcome, Lights, PointLightItem,
+    Renderer, MAX_POINT_LIGHTS,
 };
 
+use crate::automation::{build_frame_plan, AutomationSummary};
 use crate::bench::FrameTimer;
 use crate::error::Error;
 use crate::scene::{attach_model, SceneBuilder};
@@ -26,6 +29,12 @@ const ORBIT_PER_PIXEL: f32 = 0.01;
 
 /// Radians per second the camera turns while an arrow key is held.
 const TURN_SPEED: f32 = 1.8;
+
+/// Meshes below this triangle count have nothing worth simplifying.
+const LOD_MIN_TRIANGLES: usize = 24;
+
+/// Generated LOD meshes get ids above every asset mesh loaded today.
+const LOD_MESH_ID_OFFSET: u32 = 1_000_000;
 
 /// Builds and runs an application.
 ///
@@ -38,6 +47,10 @@ pub struct App {
     benchmark: bool,
     /// Whether F3 starts with the panel open; the environment variable is for A/B runs.
     overlay: bool,
+    /// Whether culling, LOD, instancing and adaptive quality are allowed.
+    automation_enabled: bool,
+    /// Target frame rate in frames per second.
+    target_fps: f32,
 }
 
 impl Default for App {
@@ -62,6 +75,8 @@ impl App {
             frame_limit,
             benchmark,
             overlay,
+            automation_enabled: true,
+            target_fps: DEFAULT_TARGET_FPS,
         }
     }
 
@@ -82,6 +97,25 @@ impl App {
         self
     }
 
+    /// Turns off every automatic decision: instancing, culling, LOD and adaptive quality.
+    ///
+    /// The shadow budget returns to 2048 and the render scale stays at `THERMIK_SCALE`, or at
+    /// 1.0 when that variable is unset. The decision log stays empty.
+    pub fn manual(mut self) -> Self {
+        self.automation_enabled = false;
+        self
+    }
+
+    /// Sets the frame rate the automatic quality controller works toward, in frames per second.
+    pub fn target_fps(mut self, target_fps: f32) -> Self {
+        self.target_fps = if target_fps.is_finite() && target_fps > 0.0 {
+            target_fps.clamp(1.0, 1000.0)
+        } else {
+            DEFAULT_TARGET_FPS
+        };
+        self
+    }
+
     /// Loads the scene and runs until the window closes.
     ///
     /// The first frame waits for the assets to load; a missing file is reported here, naming the
@@ -93,16 +127,25 @@ impl App {
             frame_limit,
             benchmark,
             overlay,
+            automation_enabled,
+            target_fps,
         } = self;
         // An occluded window is not presented at the display rate, so a benchmark would time a
         // loop that never waits for vertical sync. Keeping it on top is only for measurement.
         options.always_on_top = benchmark;
+        let settings = RunSettings {
+            frame_limit,
+            benchmark,
+            overlay,
+            automation_enabled,
+            target_fps,
+        };
         let (scene, assets) = prepare(builder)?;
 
         let create = move |window: Arc<Window>| {
             let (width, height) = window.size();
             let renderer = pollster::block_on(Renderer::new(window, width, height))?;
-            Running::new(renderer, scene, &assets, frame_limit, benchmark, overlay)
+            Running::new(renderer, scene, &assets, settings)
         };
 
         match thermik_platform::run(options, create, handle) {
@@ -152,6 +195,15 @@ fn asset_root() -> PathBuf {
         .join("assets")
 }
 
+/// Configuration carried from [`App`] into the running application.
+struct RunSettings {
+    frame_limit: Option<u64>,
+    benchmark: bool,
+    overlay: bool,
+    automation_enabled: bool,
+    target_fps: f32,
+}
+
 /// Everything that lives for as long as the window does.
 struct Running {
     renderer: Renderer,
@@ -166,13 +218,29 @@ struct Running {
     last_presented: Option<Instant>,
     frames: u64,
     frame_limit: Option<u64>,
+    /// Objects as extracted from the scene, before automation.
+    extracted: Vec<DrawItem>,
+    /// Objects after culling, LOD and regrouping, handed to the renderer.
     items: Vec<DrawItem>,
+    batches: Vec<DrawBatch>,
+    /// Which extracted objects allow automatic LOD.
+    auto_lod: HashMap<u64, bool>,
+    /// Object-space bounds of every uploaded mesh.
+    mesh_bounds: HashMap<MeshId, Aabb>,
+    /// Full mesh to generated simplified mesh.
+    lod_meshes: HashMap<MeshId, MeshId>,
+    /// Last chosen level per entity, for LOD hysteresis.
+    lod_levels: HashMap<u64, thermik_auto::LodLevel>,
     sun: Option<DirectionalLightItem>,
     points: Vec<PointLightItem>,
     started: Instant,
     timer: FrameTimer,
     stats: FrameStats,
     overlay_enabled: bool,
+    automation_enabled: bool,
+    target_fps: f32,
+    scale_locked: bool,
+    controller: QualityController,
 }
 
 impl Running {
@@ -180,12 +248,25 @@ impl Running {
         mut renderer: Renderer,
         scene: Scene,
         assets: &Assets,
-        frame_limit: Option<u64>,
-        benchmark: bool,
-        overlay: bool,
+        settings: RunSettings,
     ) -> Result<Self> {
+        let RunSettings {
+            frame_limit,
+            benchmark,
+            overlay,
+            automation_enabled,
+            target_fps,
+        } = settings;
+        let mut mesh_bounds = HashMap::new();
+        let mut lod_meshes = HashMap::new();
         for (id, mesh) in assets.meshes() {
             renderer.upload_mesh(id, mesh);
+            mesh_bounds.insert(id, mesh.bounds);
+            if mesh.triangle_count() > LOD_MIN_TRIANGLES {
+                let simplified_id = MeshId(id.0 + LOD_MESH_ID_OFFSET);
+                renderer.upload_mesh(simplified_id, &mesh.simplified());
+                lod_meshes.insert(id, simplified_id);
+            }
         }
         for (id, material) in assets.materials() {
             let base_color = material.texture.and_then(|id| assets.texture(id));
@@ -193,6 +274,18 @@ impl Running {
                 .metallic_roughness_texture
                 .and_then(|id| assets.texture(id));
             renderer.upload_material(id, material, base_color, metallic_roughness)?;
+        }
+
+        let scale_locked = std::env::var_os("THERMIK_SCALE").is_some();
+        let mut stats = FrameStats::new();
+        if automation_enabled {
+            stats.clear_decisions();
+        } else {
+            if !scale_locked {
+                renderer.set_scale(1.0);
+            }
+            renderer.set_shadow_size(2048);
+            stats.clear_decisions();
         }
 
         Ok(Self {
@@ -206,14 +299,111 @@ impl Running {
             last_presented: None,
             frames: 0,
             frame_limit,
+            extracted: Vec::new(),
             items: Vec::new(),
+            batches: Vec::new(),
+            auto_lod: HashMap::new(),
+            mesh_bounds,
+            lod_meshes,
+            lod_levels: HashMap::new(),
             sun: None,
             points: Vec::new(),
             started: Instant::now(),
             timer: FrameTimer::new(benchmark),
-            stats: FrameStats::new(),
+            stats,
             overlay_enabled: overlay,
+            automation_enabled,
+            target_fps,
+            scale_locked,
+            controller: QualityController::new(TuningSettings {
+                enabled: automation_enabled,
+                target_fps,
+            }),
         })
+    }
+
+    /// Publishes this frame's counters and human-readable decisions.
+    fn record_plan(&mut self, summary: AutomationSummary) {
+        let counts = self.stats.counts_mut();
+        counts.automation_enabled = self.automation_enabled;
+        counts.target_fps = self.target_fps;
+        counts.shadow_size = self.renderer.shadow_size();
+        counts.culled_object_count = summary.culled_object_count;
+        counts.instanced_object_count = summary.instanced_object_count;
+        counts.batch_count = summary.batch_count;
+        counts.simplified_object_count = summary.simplified_object_count;
+
+        if !self.automation_enabled {
+            return;
+        }
+        let frame = self.frames;
+        if summary.culled_object_count > 0 {
+            self.stats.record_decision(Decision {
+                frame,
+                feature: "culling".to_string(),
+                reason: format!(
+                    "{} of {} objects are outside the camera frustum",
+                    summary.culled_object_count,
+                    self.extracted.len()
+                ),
+                before: format!("{} objects", self.extracted.len()),
+                after: format!("{} objects", self.items.len()),
+            });
+        }
+        if summary.batch_count > 0 && summary.instanced_object_count > 0 {
+            self.stats.record_decision(Decision {
+                frame,
+                feature: "instancing".to_string(),
+                reason: format!(
+                    "{} identical objects share {} instance draws",
+                    summary.instanced_object_count, summary.batch_count
+                ),
+                before: format!("{} draw calls", self.items.len()),
+                after: format!("{} draw calls", summary.batch_count),
+            });
+        }
+        if summary.simplified_object_count > 0 {
+            self.stats.record_decision(Decision {
+                frame,
+                feature: "lod".to_string(),
+                reason: format!(
+                    "{} distant objects cover too little of the screen for full geometry",
+                    summary.simplified_object_count
+                ),
+                before: format!("{} full meshes", self.items.len()),
+                after: format!("{} simplified meshes", summary.simplified_object_count),
+            });
+        }
+    }
+
+    /// Applies a quality step after a measured frame, if the controller asks for one.
+    fn tune_quality(&mut self) {
+        if !self.automation_enabled || self.stats.frame_time().is_empty() {
+            return;
+        }
+        let Some(decision) = self.controller.decide(self.stats.frame_time().median_ms()) else {
+            return;
+        };
+        if !self.scale_locked {
+            self.renderer.set_scale(decision.level.frame_scale);
+        }
+        self.renderer.set_shadow_size(decision.level.shadow_size);
+        let after = if self.scale_locked {
+            format!(
+                "scale {:.2} fixed by THERMIK_SCALE, shadow {}",
+                self.renderer.scale(),
+                decision.level.shadow_size
+            )
+        } else {
+            decision.action.after
+        };
+        self.stats.record_decision(Decision {
+            frame: self.frames,
+            feature: decision.action.feature,
+            reason: decision.action.reason,
+            before: decision.action.before,
+            after,
+        });
     }
 
     fn redraw(&mut self) -> Control {
@@ -256,9 +446,21 @@ impl Running {
             .record_stage(elapsed, FrameStage::Update, mark.elapsed());
 
         mark = Instant::now();
-        extract_into(&self.scene, &mut self.items);
+        extract_into(&self.scene, &mut self.extracted, &mut self.auto_lod);
         extract_lights(&self.scene, &mut self.sun, &mut self.points);
-        let frame = FrameData::new(
+        let plan = build_frame_plan(
+            &self.extracted,
+            &self.mesh_bounds,
+            &self.lod_meshes,
+            &mut self.lod_levels,
+            &self.auto_lod,
+            view_projection,
+            self.automation_enabled,
+        );
+        self.items = plan.items;
+        self.batches = plan.batches;
+        self.record_plan(plan.summary);
+        let mut frame = FrameData::new(
             view_projection,
             camera_position,
             near,
@@ -269,6 +471,7 @@ impl Running {
                 points: &self.points,
             },
         );
+        frame.batches = std::mem::take(&mut self.batches);
         self.stats
             .record_stage(elapsed, FrameStage::Extract, mark.elapsed());
 
@@ -307,6 +510,9 @@ impl Running {
             }
         }
         self.timer.record(elapsed, presented, since_previous);
+        if presented {
+            self.tune_quality();
+        }
 
         if self.frame_limit.is_some_and(|limit| self.frames >= limit) {
             return Control::Exit;
@@ -324,8 +530,9 @@ impl Drop for Running {
 /// Reads the drawable parts of the scene into renderer data.
 ///
 /// This is the extract step of the frame: the renderer never sees the scene or the ECS.
-fn extract_into(scene: &Scene, items: &mut Vec<DrawItem>) {
+fn extract_into(scene: &Scene, items: &mut Vec<DrawItem>, auto_lod: &mut HashMap<u64, bool>) {
     items.clear();
+    auto_lod.clear();
     for entity in scene.entities() {
         let Some(instance) = scene.get::<MeshInstance>(entity) else {
             continue;
@@ -338,6 +545,10 @@ fn extract_into(scene: &Scene, items: &mut Vec<DrawItem>) {
             .copied()
             .unwrap_or(DrawLayer::DEFAULT)
             .0;
+        auto_lod.insert(
+            entity.id(),
+            scene.get::<AutoLod>(entity).copied().unwrap_or_default().0,
+        );
         items.push(DrawItem {
             id: entity.id(),
             mesh: instance.mesh,
@@ -498,9 +709,11 @@ mod tests {
         scene.update_globals();
 
         let mut items = Vec::new();
-        extract_into(&scene, &mut items);
+        let mut auto_lod = HashMap::new();
+        extract_into(&scene, &mut items, &mut auto_lod);
 
         assert_eq!(items.len(), 1);
+        assert_eq!(auto_lod.get(&entity.id()), Some(&true));
         assert_eq!(items[0].mesh, MeshId(2));
         assert_eq!(items[0].material, MaterialId(3));
         assert_eq!(items[0].layer, 5);
@@ -519,6 +732,30 @@ mod tests {
         assert_eq!(app.builder.models.len(), 1);
         let (root, _) = &app.builder.models[0];
         assert!(app.builder.scene.get::<thermik_core::Spin>(*root).is_some());
+    }
+
+    #[test]
+    fn manual_disables_the_quality_controller() {
+        let app = App::new().manual();
+        assert!(!app.automation_enabled);
+        let mut controller = QualityController::new(TuningSettings {
+            enabled: app.automation_enabled,
+            target_fps: app.target_fps,
+        });
+        for _ in 0..1000 {
+            assert!(controller.decide(40.0).is_none());
+        }
+    }
+
+    #[test]
+    fn target_fps_is_measured_in_frames_per_second() {
+        let app = App::new().target_fps(30.0);
+        assert_eq!(app.target_fps, 30.0);
+        assert_eq!(App::new().target_fps, DEFAULT_TARGET_FPS);
+        assert_eq!(
+            App::new().target_fps(f32::NAN).target_fps,
+            DEFAULT_TARGET_FPS
+        );
     }
 
     #[test]

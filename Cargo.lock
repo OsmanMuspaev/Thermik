@@ -2125,6 +2125,7 @@ dependencies = [
 name = "thermik"
 version = "0.5.2"
 dependencies = [
+ "glam 0.33.12",
  "pollster",
  "thermik-assets",
  "thermik-audio",
