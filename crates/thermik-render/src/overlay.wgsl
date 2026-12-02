@@ -23,6 +23,8 @@ struct VertexOutput {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
+    // The fragment stage cannot also declare @builtin(position), so carry the pixel coordinate.
+    @location(2) pixel: vec2<f32>,
 };
 
 @vertex
@@ -32,12 +34,13 @@ fn vs_quad(input: VertexInput) -> VertexOutput {
     output.clip = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
     output.uv = input.uv;
     output.color = input.color;
+    output.pixel = input.position;
     return output;
 }
 
 @fragment
-fn fs_quad(input: VertexOutput, @builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let source = textureLoad(source_texture, vec2<i32>(position.xy), 0);
+fn fs_quad(input: VertexOutput) -> @location(0) vec4<f32> {
+    let source = textureLoad(source_texture, vec2<i32>(input.pixel), 0);
     let coverage = textureSample(atlas_texture, atlas_sampler, input.uv).r;
     let color = mix(source.rgb, input.color.rgb, input.color.a * coverage);
     return vec4<f32>(color, 1.0);

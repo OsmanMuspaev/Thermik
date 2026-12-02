@@ -1,12 +1,13 @@
 //! The application: window, scene, assets and the frame loop.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use thermik_assets::Assets;
 use thermik_core::{
-    DirectionalLight, DrawLayer, GlobalTransform, MeshInstance, PointLight, Scene, Time,
+    DirectionalLight, DrawLayer, GlobalTransform, MeshInstance, ModelName, PointLight, Scene, Time,
 };
 use thermik_diag::{FrameStage, FrameStats};
 use thermik_platform::{Control, Event, KeyCode, MouseButton, RunError, Window, WindowOptions};
@@ -34,6 +35,8 @@ pub struct App {
     builder: SceneBuilder,
     frame_limit: Option<u64>,
     benchmark: bool,
+    /// Whether F3 starts with the panel open; the environment variable is for A/B runs.
+    overlay: bool,
 }
 
 impl Default for App {
@@ -51,11 +54,13 @@ impl App {
         // Frame-time numbers are only published from a release build, but the switch is read
         // here so that every example can be measured without a second entry point.
         let benchmark = std::env::var_os("THERMIK_BENCH").is_some();
+        let overlay = std::env::var_os("THERMIK_OVERLAY").is_some();
         Self {
             options: WindowOptions::default(),
             builder: SceneBuilder::new(),
             frame_limit,
             benchmark,
+            overlay,
         }
     }
 
@@ -86,6 +91,7 @@ impl App {
             builder,
             frame_limit,
             benchmark,
+            overlay,
         } = self;
         // An occluded window is not presented at the display rate, so a benchmark would time a
         // loop that never waits for vertical sync. Keeping it on top is only for measurement.
@@ -101,6 +107,7 @@ impl App {
                 &assets,
                 frame_limit,
                 benchmark,
+                overlay,
             ))
         };
 
@@ -117,7 +124,7 @@ fn prepare(mut builder: SceneBuilder) -> Result<(Scene, Assets)> {
     let mut assets = Assets::new(asset_root());
     for (root, spec) in std::mem::take(&mut builder.models) {
         let model = assets.load_model(&spec.path)?;
-        attach_model(&mut builder.scene, root, &model, spec.layer);
+        attach_model(&mut builder.scene, root, &model, spec.layer, &spec.path);
     }
     // A scene that declares no light would draw every surface black, which reads as a broken
     // engine rather than a choice. One default sun is the same good default as the camera.
@@ -161,6 +168,7 @@ struct Running {
     started: Instant,
     timer: FrameTimer,
     stats: FrameStats,
+    overlay_enabled: bool,
 }
 
 impl Running {
@@ -170,6 +178,7 @@ impl Running {
         assets: &Assets,
         frame_limit: Option<u64>,
         benchmark: bool,
+        overlay: bool,
     ) -> Self {
         for (id, mesh) in assets.meshes() {
             renderer.upload_mesh(id, mesh);
@@ -198,6 +207,7 @@ impl Running {
             started: Instant::now(),
             timer: FrameTimer::new(benchmark),
             stats: FrameStats::new(),
+            overlay_enabled: overlay,
         }
     }
 
@@ -260,7 +270,16 @@ impl Running {
             .record_stage(elapsed, FrameStage::Extract, mark.elapsed());
 
         mark = Instant::now();
-        let rendered = self.renderer.render(&frame, &mut self.stats, None);
+        let panel = if self.overlay_enabled {
+            // Counting names costs nothing worth paying when nobody is looking at the panel.
+            extract_model_counts(&self.scene, self.stats.model_counts_mut());
+            Some(thermik_diag::lines(&self.stats))
+        } else {
+            None
+        };
+        let rendered = self
+            .renderer
+            .render(&frame, &mut self.stats, panel.as_deref());
         self.stats
             .record_stage(elapsed, FrameStage::Render, mark.elapsed());
         if let Err(error) = rendered {
@@ -343,6 +362,19 @@ fn extract_lights(
     }
 }
 
+/// Counts drawables per model name, so advice can name the model it is talking about.
+fn extract_model_counts(scene: &Scene, counts: &mut HashMap<String, usize>) {
+    counts.clear();
+    for entity in scene.entities() {
+        if scene.get::<MeshInstance>(entity).is_none() {
+            continue;
+        }
+        if let Some(name) = scene.get::<ModelName>(entity) {
+            *counts.entry(name.0.clone()).or_insert(0) += 1;
+        }
+    }
+}
+
 fn handle(app: &mut Running, event: Event) -> Control {
     match event {
         Event::Resized { width, height } => app.renderer.resize(width, height),
@@ -370,6 +402,15 @@ fn handle(app: &mut Running, event: Event) -> Control {
                 camera.zoom((-delta * 0.1).exp());
             }
         }
+        // Only the press toggles: an autorepeat would flip the panel back and forth.
+        Event::Key {
+            code: KeyCode::F3,
+            pressed: true,
+        } => app.overlay_enabled = !app.overlay_enabled,
+        Event::Key {
+            code: KeyCode::F3,
+            pressed: false,
+        } => {}
         Event::Key { code, pressed } => app.keys.set(code, pressed),
         // A key released while another window has the focus never arrives, so the camera would
         // keep turning until the key is pressed again.
@@ -516,6 +557,26 @@ mod tests {
         assert!(extracted_sun.is_some());
         assert_eq!(points.len(), MAX_POINT_LIGHTS);
         assert_eq!(points[0].position.x, 0.0);
+    }
+
+    #[test]
+    fn model_counts_name_the_file_each_drawable_came_from() {
+        let mut scene = Scene::new();
+        for _ in 0..3 {
+            let entity = scene.spawn();
+            scene.insert(
+                entity,
+                MeshInstance {
+                    mesh: thermik_core::MeshId(1),
+                    material: thermik_core::MaterialId(1),
+                },
+            );
+            scene.insert(entity, ModelName("tree.glb".to_string()));
+        }
+        let mut counts = HashMap::new();
+        extract_model_counts(&scene, &mut counts);
+
+        assert_eq!(counts.get("tree.glb"), Some(&3));
     }
 
     #[test]

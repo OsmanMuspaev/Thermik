@@ -139,7 +139,7 @@ impl IntoSceneItem for CameraSpec {
 ///
 /// A node with several primitives gets one entity per primitive as a child of the node, because
 /// one entity carries one mesh and one material.
-pub(crate) fn attach_model(scene: &mut Scene, root: Entity, model: &Model, layer: i16) {
+pub(crate) fn attach_model(scene: &mut Scene, root: Entity, model: &Model, layer: i16, name: &str) {
     let mut node_entities = Vec::with_capacity(model.nodes.len());
     for node in &model.nodes {
         let entity = scene.spawn_with_transform(node.transform);
@@ -148,6 +148,7 @@ pub(crate) fn attach_model(scene: &mut Scene, root: Entity, model: &Model, layer
         for &(mesh, material) in &node.meshes {
             let drawable = scene.spawn_with_transform(Transform::IDENTITY);
             scene.insert(drawable, DrawLayer(layer));
+            scene.insert(drawable, thermik_core::ModelName(name.to_string()));
             scene.insert(drawable, MeshInstance { mesh, material });
             scene.set_parent(drawable, entity);
         }
@@ -197,7 +198,7 @@ mod tests {
     fn a_model_becomes_one_entity_per_drawable_with_its_layer() {
         let mut scene = Scene::new();
         let root = scene.spawn();
-        attach_model(&mut scene, root, &two_node_model(), 4);
+        attach_model(&mut scene, root, &two_node_model(), 4, "test.glb");
         scene.update_globals();
 
         let drawables: Vec<Entity> = scene
@@ -247,7 +248,7 @@ mod tests {
     fn a_model_root_is_parented_to_the_entity_that_spins_it() {
         let mut scene = Scene::new();
         let root = scene.spawn();
-        attach_model(&mut scene, root, &two_node_model(), 0);
+        attach_model(&mut scene, root, &two_node_model(), 0, "test.glb");
         scene.update_globals();
 
         let model_root = scene

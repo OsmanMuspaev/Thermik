@@ -251,6 +251,11 @@ impl FrameStats {
         &self.model_counts
     }
 
+    /// The same counts, mutable so the facade can fill them without an extra allocation.
+    pub fn model_counts_mut(&mut self) -> &mut HashMap<String, usize> {
+        &mut self.model_counts
+    }
+
     /// Full frame intervals after warmup.
     pub fn frame_time(&self) -> &SampleWindow {
         &self.frame_time

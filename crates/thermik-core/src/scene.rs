@@ -6,6 +6,10 @@ use glam::{Mat4, Quat};
 
 use crate::{Camera, Entity, Time, Transform, World};
 
+/// The model file a drawable came from, used by diagnostics to name repeated geometry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelName(pub String);
+
 /// The entity's parent in the hierarchy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Parent(pub Entity);
