@@ -12,6 +12,10 @@ commits since the previous tag, in terms of what a user can see — not in terms
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.4.0] - 2026-12-02
+
 ### Added
 
 - The frame runs through a render graph: every pass declares what it reads and writes, the graph
