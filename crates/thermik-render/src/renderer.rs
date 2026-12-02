@@ -241,6 +241,18 @@ pub struct FrameData<'a> {
     pub lights: Lights<'a>,
 }
 
+/// What happened to a frame the renderer was asked to draw.
+///
+/// The caller needs this to time its own loop: an interval measured across a frame that never
+/// reached the display is the cost of asking for a frame, not the cost of a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameOutcome {
+    /// The frame was drawn, submitted and presented.
+    Presented,
+    /// The surface handed out no image, so nothing was drawn and nothing was presented.
+    Skipped,
+}
+
 /// Why the renderer could not be created.
 #[derive(Debug)]
 pub enum RendererError {
@@ -1027,15 +1039,17 @@ impl Renderer {
 
     /// Draws and presents one frame, recording pass timings into `stats`.
     ///
-    /// `overlay` carries the panel text; `None` keeps the graph exactly as it was in M4.
+    /// `overlay` carries the panel text; `None` keeps the graph exactly as it was in M4. The
+    /// outcome says whether the frame reached the display, so a caller that times the loop can
+    /// leave out the frames that were only attempted.
     pub fn render(
         &mut self,
         frame: &FrameData<'_>,
         stats: &mut FrameStats,
         overlay: Option<&[String]>,
-    ) -> Result<(), RenderError> {
+    ) -> Result<FrameOutcome, RenderError> {
         if self.config.width == 0 || self.config.height == 0 {
-            return Ok(());
+            return Ok(FrameOutcome::Skipped);
         }
         self.timer.begin_frame(stats);
 
@@ -1093,11 +1107,11 @@ impl Renderer {
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(&self.device, &self.config);
-                return Ok(());
+                return Ok(FrameOutcome::Skipped);
             }
             // Nothing to show: the frame is dropped rather than drawn into a hidden surface.
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(());
+                return Ok(FrameOutcome::Skipped);
             }
             wgpu::CurrentSurfaceTexture::Lost => {
                 // macOS drops the drawable when the display or its resolution changes; a fresh
@@ -1106,7 +1120,7 @@ impl Renderer {
                     (self.surface_factory)(&self.instance).map_err(RenderError::Surface)?;
                 self.surface = surface;
                 self.surface.configure(&self.device, &self.config);
-                return Ok(());
+                return Ok(FrameOutcome::Skipped);
             }
             wgpu::CurrentSurfaceTexture::Validation => return Err(RenderError::Validation),
         };
@@ -1321,7 +1335,7 @@ impl Renderer {
         self.previous_view_projection = Some(projection.motion);
         self.frame_index += 1;
         self.jitter_index = (self.jitter_index + 1) % JITTER_SAMPLES;
-        Ok(())
+        Ok(FrameOutcome::Presented)
     }
 
     fn encode_shadow(&self, encoder: &mut wgpu::CommandEncoder, order: &[&DrawItem]) {

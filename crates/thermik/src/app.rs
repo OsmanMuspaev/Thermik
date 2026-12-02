@@ -12,7 +12,8 @@ use thermik_core::{
 use thermik_diag::{FrameStage, FrameStats};
 use thermik_platform::{Control, Event, KeyCode, MouseButton, RunError, Window, WindowOptions};
 use thermik_render::{
-    DirectionalLightItem, DrawItem, FrameData, Lights, PointLightItem, Renderer, MAX_POINT_LIGHTS,
+    DirectionalLightItem, DrawItem, FrameData, FrameOutcome, Lights, PointLightItem, Renderer,
+    MAX_POINT_LIGHTS,
 };
 
 use crate::bench::FrameTimer;
@@ -152,7 +153,10 @@ struct Running {
     cursor: Option<(f64, f64)>,
     dragging: bool,
     keys: Keys,
+    /// When the last frame began; drives the simulation step, so it advances on every attempt.
     last_frame: Instant,
+    /// When the last frame reached the display; drives the measurements, so it does not.
+    last_presented: Option<Instant>,
     frames: u64,
     frame_limit: Option<u64>,
     items: Vec<DrawItem>,
@@ -192,6 +196,7 @@ impl Running {
             dragging: false,
             keys: Keys::default(),
             last_frame: Instant::now(),
+            last_presented: None,
             frames: 0,
             frame_limit,
             items: Vec::new(),
@@ -208,10 +213,8 @@ impl Running {
         let now = Instant::now();
         let interval = now.duration_since(self.last_frame);
         let elapsed = now.duration_since(self.started);
-        // The measurement uses the unclamped interval: a stall is exactly what the share of slow
-        // frames exists to show, and clamping it to the simulation step would hide it.
-        self.timer.record(elapsed, interval);
-        self.stats.record_frame(elapsed, interval);
+        // The simulation step uses the unclamped interval: a stall is exactly what the share of
+        // slow frames exists to show, and clamping it to the simulation step would hide it.
         let step = interval.as_secs_f32().min(Time::MAX_STEP);
         self.last_frame = now;
         self.time.tick(step);
@@ -275,12 +278,29 @@ impl Running {
             .render(&frame, &mut self.stats, panel.as_deref());
         self.stats
             .record_stage(elapsed, FrameStage::Render, mark.elapsed());
-        if let Err(error) = rendered {
-            eprintln!("{error}");
-            return Control::Exit;
-        }
+        let presented = match rendered {
+            Ok(outcome) => outcome == FrameOutcome::Presented,
+            Err(error) => {
+                eprintln!("{error}");
+                return Control::Exit;
+            }
+        };
 
         self.frames += 1;
+        // The benchmark times the gap between two frames that reached the display: a frame the
+        // surface refused never became one, and its interval would measure the wait instead.
+        let presented_at = Instant::now();
+        let since_previous = self
+            .last_presented
+            .map(|previous| presented_at.duration_since(previous));
+        if presented {
+            self.last_presented = Some(presented_at);
+            if let Some(interval) = since_previous {
+                self.stats.record_frame(elapsed, interval);
+            }
+        }
+        self.timer.record(elapsed, presented, since_previous);
+
         if self.frame_limit.is_some_and(|limit| self.frames >= limit) {
             return Control::Exit;
         }

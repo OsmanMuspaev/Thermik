@@ -25,6 +25,10 @@ const WARMUP: Duration = Duration::from_secs(1);
 pub(crate) struct FrameTimer {
     enabled: bool,
     samples: Vec<Duration>,
+    /// Frames the loop asked for, whether or not they reached the display.
+    attempted: u64,
+    /// Frames that were actually presented.
+    presented: u64,
 }
 
 impl FrameTimer {
@@ -33,13 +37,35 @@ impl FrameTimer {
         Self {
             enabled,
             samples: Vec::new(),
+            attempted: 0,
+            presented: 0,
         }
     }
 
-    /// Records one frame: `elapsed` is the time since the application started, `interval` the
-    /// time since the previous frame began.
-    pub(crate) fn record(&mut self, elapsed: Duration, interval: Duration) {
-        if !self.enabled || elapsed < WARMUP || interval.is_zero() {
+    /// Records one frame.
+    ///
+    /// `presented` says whether the frame reached the display; `interval` is the time since the
+    /// previous presented frame, and `None` for the first one. An interval is kept only for a
+    /// presented frame: the gap before a frame the surface refused measures the wait for a
+    /// drawable, not the frame.
+    pub(crate) fn record(
+        &mut self,
+        elapsed: Duration,
+        presented: bool,
+        interval: Option<Duration>,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        self.attempted += 1;
+        if !presented {
+            return;
+        }
+        self.presented += 1;
+        let Some(interval) = interval else {
+            return;
+        };
+        if elapsed < WARMUP || interval.is_zero() {
             return;
         }
         self.samples.push(interval);
@@ -52,11 +78,27 @@ impl FrameTimer {
         }
         match self.summary() {
             Some(summary) => println!("{summary}"),
-            None => println!("bench: the run ended inside the one-second warmup; nothing measured"),
+            None => println!("bench: {}", self.empty_reason()),
         }
     }
 
-    /// The summary line, or `None` when the timer is off or saw no frames.
+    /// Why no summary could be printed, in terms of what the run actually did.
+    fn empty_reason(&self) -> String {
+        if self.presented == 0 {
+            format!(
+                "no frame reached the display (presented 0 of {}); nothing measured",
+                self.attempted
+            )
+        } else {
+            format!(
+                "presented {} of {}, and every one fell inside the one-second warmup; \
+                 nothing measured",
+                self.presented, self.attempted
+            )
+        }
+    }
+
+    /// The summary line, or `None` when the timer is off or saw no presented frame.
     pub(crate) fn summary(&self) -> Option<String> {
         if !self.enabled || self.samples.is_empty() {
             return None;
@@ -80,10 +122,19 @@ impl FrameTimer {
             count as f64 / self.samples.len() as f64 * 100.0
         };
 
+        let missing = self.attempted - self.presented;
+        let note = match missing {
+            0 => String::new(),
+            1 => ", 1 frame not presented and left out".to_string(),
+            count => format!(", {count} frames not presented and left out"),
+        };
+
         Some(format!(
-            "bench: frames {}, median {:.2} ms ({:.1} fps), average {:.1} fps, \
+            "bench: presented {}/{}{}, median {:.2} ms ({:.1} fps), average {:.1} fps, \
              over {:.2} ms {:.2}%, over {:.2} ms {:.2}%",
-            self.samples.len(),
+            self.presented,
+            self.attempted,
+            note,
             median.as_secs_f64() * 1000.0,
             1.0 / median.as_secs_f64(),
             average_fps,
@@ -103,11 +154,16 @@ mod tests {
         Duration::from_millis(value)
     }
 
+    /// A frame presented well after the warmup, with `interval` since the previous one.
+    fn presented(timer: &mut FrameTimer, interval: Duration) {
+        timer.record(Duration::from_secs(2), true, Some(interval));
+    }
+
     #[test]
     fn frames_inside_the_first_second_are_ignored() {
         let mut timer = FrameTimer::new(true);
-        timer.record(milliseconds(500), milliseconds(100));
-        timer.record(Duration::from_millis(1500), milliseconds(10));
+        timer.record(milliseconds(500), true, Some(milliseconds(100)));
+        timer.record(Duration::from_millis(1500), true, Some(milliseconds(10)));
 
         assert_eq!(timer.samples, vec![milliseconds(10)]);
     }
@@ -116,7 +172,7 @@ mod tests {
     fn the_median_of_an_odd_count_is_the_middle_sample() {
         let mut timer = FrameTimer::new(true);
         for interval in [30, 10, 20] {
-            timer.record(Duration::from_secs(2), milliseconds(interval));
+            presented(&mut timer, milliseconds(interval));
         }
 
         let summary = timer.summary().expect("the timer is on and has samples");
@@ -127,7 +183,7 @@ mod tests {
     fn the_median_of_an_even_count_averages_the_two_middle_samples() {
         let mut timer = FrameTimer::new(true);
         for interval in [10, 30, 20, 40] {
-            timer.record(Duration::from_secs(2), milliseconds(interval));
+            presented(&mut timer, milliseconds(interval));
         }
 
         let summary = timer.summary().expect("the timer is on and has samples");
@@ -138,7 +194,7 @@ mod tests {
     fn the_slow_share_counts_frames_over_the_budget() {
         let mut timer = FrameTimer::new(true);
         for interval in [10, 10, 10, 20] {
-            timer.record(Duration::from_secs(2), milliseconds(interval));
+            presented(&mut timer, milliseconds(interval));
         }
 
         let summary = timer.summary().expect("the timer is on and has samples");
@@ -149,7 +205,7 @@ mod tests {
     fn a_hitch_is_a_frame_that_misses_a_whole_slot() {
         let mut timer = FrameTimer::new(true);
         for interval in [10, 10, 10, 30] {
-            timer.record(Duration::from_secs(2), milliseconds(interval));
+            presented(&mut timer, milliseconds(interval));
         }
 
         let summary = timer.summary().expect("the timer is on and has samples");
@@ -159,8 +215,58 @@ mod tests {
     #[test]
     fn a_disabled_timer_keeps_nothing() {
         let mut timer = FrameTimer::new(false);
-        timer.record(Duration::from_secs(2), milliseconds(10));
+        presented(&mut timer, milliseconds(10));
 
         assert!(timer.summary().is_none());
+    }
+
+    #[test]
+    fn a_frame_that_was_not_presented_adds_no_sample() {
+        let mut timer = FrameTimer::new(true);
+        presented(&mut timer, milliseconds(10));
+        timer.record(Duration::from_secs(2), false, Some(milliseconds(10)));
+        presented(&mut timer, milliseconds(10));
+
+        assert_eq!(timer.samples.len(), 2);
+        assert_eq!(timer.attempted, 3);
+        assert_eq!(timer.presented, 2);
+    }
+
+    #[test]
+    fn the_summary_names_how_many_frames_reached_the_display() {
+        let mut timer = FrameTimer::new(true);
+        for _ in 0..3 {
+            presented(&mut timer, milliseconds(16));
+        }
+        timer.record(Duration::from_secs(2), false, None);
+
+        let summary = timer.summary().expect("three frames were presented");
+        assert!(summary.contains("presented 3/4"), "{summary}");
+        assert!(summary.contains("1 frame not presented"), "{summary}");
+    }
+
+    #[test]
+    fn a_run_that_presented_nothing_says_so_instead_of_printing_a_median() {
+        let mut timer = FrameTimer::new(true);
+        for _ in 0..5 {
+            timer.record(Duration::from_secs(2), false, None);
+        }
+
+        assert!(timer.summary().is_none());
+        let reason = timer.empty_reason();
+        assert!(reason.contains("presented 0 of 5"), "{reason}");
+        assert!(reason.contains("nothing measured"), "{reason}");
+    }
+
+    #[test]
+    fn a_run_that_only_presented_inside_the_warmup_says_so() {
+        let mut timer = FrameTimer::new(true);
+        timer.record(milliseconds(400), true, Some(milliseconds(16)));
+        timer.record(milliseconds(700), true, Some(milliseconds(16)));
+
+        assert!(timer.summary().is_none());
+        let reason = timer.empty_reason();
+        assert!(reason.contains("one-second warmup"), "{reason}");
+        assert!(reason.contains("presented 2 of 2"), "{reason}");
     }
 }
