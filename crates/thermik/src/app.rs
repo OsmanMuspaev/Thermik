@@ -64,6 +64,7 @@ impl App {
             title: title.to_string(),
             width,
             height,
+            always_on_top: false,
         };
         self
     }
@@ -80,11 +81,14 @@ impl App {
     /// path that was searched, rather than as a black window.
     pub fn run(self) -> Result<()> {
         let Self {
-            options,
+            mut options,
             builder,
             frame_limit,
             benchmark,
         } = self;
+        // An occluded window is not presented at the display rate, so a benchmark would time a
+        // loop that never waits for vertical sync. Keeping it on top is only for measurement.
+        options.always_on_top = benchmark;
         let (scene, assets) = prepare(builder)?;
 
         let create = move |window: Arc<Window>| {
