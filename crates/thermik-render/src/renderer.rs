@@ -25,6 +25,9 @@ const SCENE_SHADER: &str = include_str!("scene.wgsl");
 /// The shader for the fullscreen passes: upscale and tone mapping.
 const POST_SHADER: &str = include_str!("post.wgsl");
 
+/// The shader that writes motion vectors, drawn over the scene's depth buffer.
+const MOTION_SHADER: &str = include_str!("motion.wgsl");
+
 /// Depth format with enough precision that a cube of edge one shows no fighting.
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -33,6 +36,9 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Sixteen bits of float hold highlights far above one, which is exactly what an upscaler and a
 /// tone mapper need to see; an 8-bit target would clip them at the scene pass.
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Motion vectors are two half floats: an NDC delta is small and does not need a full float.
+const MOTION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 
 /// Most point lights the shader evaluates. The uniform array is fixed at this size, and the
 /// extraction stops adding lights beyond it.
@@ -99,12 +105,18 @@ const HDR: ResourceId = ResourceId("hdr");
 /// The scene's depth buffer, at render resolution.
 const DEPTH: ResourceId = ResourceId("depth");
 
+/// The per-pixel displacement between this frame and the last, at render resolution.
+const MOTION: ResourceId = ResourceId("motion");
+
 /// The upscaled linear colour that the tone map reads.
 const UPSCALED: ResourceId = ResourceId("upscaled");
 
 /// One thing to draw this frame, extracted from the scene.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawItem {
+    /// Identity that stays the same while the object lives, so the renderer can carry its
+    /// previous transform into the motion pass. It is not an ECS handle.
+    pub id: u64,
     /// Geometry to draw.
     pub mesh: MeshId,
     /// Material to draw it with.
@@ -279,6 +291,7 @@ pub struct Renderer {
     shadow_pipeline: wgpu::RenderPipeline,
     upscale_pipeline: wgpu::RenderPipeline,
     tonemap_pipeline: wgpu::RenderPipeline,
+    motion_pipeline: wgpu::RenderPipeline,
     object_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
     post_layout: wgpu::BindGroupLayout,
@@ -295,6 +308,12 @@ pub struct Renderer {
     post_buffer: wgpu::Buffer,
     meshes: HashMap<MeshId, GpuMesh>,
     materials: HashMap<MaterialId, GpuMaterial>,
+    /// Previous model matrix per object, with the frame it was last seen in.
+    history: HashMap<u64, (u64, Mat4)>,
+    /// Index of the frame being drawn; only successful frames advance it.
+    frame_index: u64,
+    /// The view-projection of the last drawn frame, before jitter.
+    previous_view_projection: Option<Mat4>,
 }
 
 impl Renderer {
@@ -384,6 +403,10 @@ impl Renderer {
         let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("thermik post shader"),
             source: wgpu::ShaderSource::Wgsl(POST_SHADER.into()),
+        });
+        let motion_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("thermik motion shader"),
+            source: wgpu::ShaderSource::Wgsl(MOTION_SHADER.into()),
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -500,6 +523,46 @@ impl Renderer {
         let upscale_pipeline = fullscreen("thermik upscale", "fs_upscale", HDR_FORMAT);
         let tonemap_pipeline = fullscreen("thermik tonemap", "fs_tonemap", format);
 
+        // The motion pass redraws the geometry with its own vertex stage and tests against the
+        // depth the scene pass wrote. It does not write depth: the scene's depth is the truth.
+        let motion_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("thermik motion"),
+                bind_group_layouts: &[Some(&frame_layout), Some(&object_layout)],
+                immediate_size: 0,
+            });
+        let motion_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("thermik motion"),
+            layout: Some(&motion_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &motion_shader,
+                entry_point: Some("vs_motion"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(VERTEX_LAYOUT)],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &motion_shader,
+                entry_point: Some("fs_motion"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: MOTION_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("thermik frame uniforms"),
             size: size_of::<FrameUniforms>() as wgpu::BufferAddress,
@@ -563,6 +626,7 @@ impl Renderer {
             shadow_pipeline,
             upscale_pipeline,
             tonemap_pipeline,
+            motion_pipeline,
             object_layout,
             texture_layout,
             post_layout,
@@ -579,6 +643,9 @@ impl Renderer {
             post_buffer,
             meshes: HashMap::new(),
             materials: HashMap::new(),
+            history: HashMap::new(),
+            frame_index: 0,
+            previous_view_projection: None,
         })
     }
 
@@ -603,6 +670,11 @@ impl Renderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
+        // The old history belongs to a different frame size: reprojecting into it would produce
+        // vectors with no relation to the pixels they land on.
+        self.history.clear();
+        self.previous_view_projection = None;
+        self.frame_index = 0;
     }
 
     /// Uploads a mesh, replacing any earlier upload with the same handle.
@@ -713,21 +785,35 @@ impl Renderer {
             .sun
             .map(|sun| fit_light_space(scene_bounds(&order, &self.meshes), sun.direction));
 
+        // An object seen for the first time, or one that skipped a frame, has no usable previous
+        // transform: its previous state is its current one, which yields a zero vector.
+        let previous_view_projection = self
+            .previous_view_projection
+            .unwrap_or(frame.view_projection);
         self.queue.write_buffer(
             &self.frame_buffer,
             0,
-            bytemuck::bytes_of(&frame_uniforms(frame, light_space.as_ref())),
+            bytemuck::bytes_of(&frame_uniforms(
+                frame,
+                light_space.as_ref(),
+                previous_view_projection,
+            )),
         );
         for (index, item) in order.iter().enumerate() {
             let material = self
                 .materials
                 .get(&item.material)
                 .ok_or(RenderError::MissingMaterial(item.material))?;
+            let previous_model = match self.history.get(&item.id) {
+                Some((seen, model)) if *seen + 1 == self.frame_index => *model,
+                _ => item.transform,
+            };
             let uniforms = ObjectUniforms {
                 model: item.transform.to_cols_array_2d(),
                 normal: normal_matrix_uniform(item.transform),
                 base_color: material.base_color,
                 factors: [material.metallic, material.roughness, 0.0, 0.0],
+                previous_model: previous_model.to_cols_array_2d(),
             };
             let offset = index as u64 * self.object_stride as u64;
             self.queue
@@ -775,6 +861,12 @@ impl Renderer {
             kind: PassKind::Scene,
             reads: &[SHADOW_MAP],
             writes: &[HDR, DEPTH],
+        });
+        graph.add(PassDesc {
+            name: "motion",
+            kind: PassKind::Motion,
+            reads: &[DEPTH],
+            writes: &[MOTION],
         });
         // The upscale placeholder sits here, before tone mapping: this is the point where the
         // real upscaler of M7 goes, and it does not need the scene pass to change.
@@ -838,6 +930,9 @@ impl Renderer {
                 PassKind::Scene => {
                     self.encode_scene(&mut encoder, &views[&HDR], &views[&DEPTH], &order)
                 }
+                PassKind::Motion => {
+                    self.encode_motion(&mut encoder, &views[&MOTION], &views[&DEPTH], &order)
+                }
                 PassKind::Upscale => self.encode_fullscreen(
                     &mut encoder,
                     "thermik upscale",
@@ -857,6 +952,13 @@ impl Renderer {
 
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame_texture);
+
+        for item in &order {
+            self.history
+                .insert(item.id, (self.frame_index, item.transform));
+        }
+        self.previous_view_projection = Some(frame.view_projection);
+        self.frame_index += 1;
         Ok(())
     }
 
@@ -943,6 +1045,51 @@ impl Renderer {
         }
     }
 
+    fn encode_motion(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        color: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        order: &[&DrawItem],
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("thermik motion pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    // Zero means "no motion": pixels no object covers stay at zero.
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                // Read-only: the scene's depth decides which fragment is visible, and the
+                // motion pass must not change it.
+                view: depth,
+                depth_ops: None,
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        pass.set_pipeline(&self.motion_pipeline);
+        pass.set_bind_group(0, &self.frame_bind_group, &[]);
+        for (index, item) in order.iter().enumerate() {
+            let Some(mesh) = self.meshes.get(&item.mesh) else {
+                continue;
+            };
+            let offset = index as u32 * self.object_stride;
+            pass.set_bind_group(1, &self.object_bind_group, &[offset]);
+            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+        }
+    }
+
     fn encode_fullscreen(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -995,6 +1142,15 @@ fn transient_descs(width: u32, height: u32) -> HashMap<ResourceId, TextureDesc> 
     let mut descs = HashMap::new();
     descs.insert(HDR, color);
     descs.insert(UPSCALED, color);
+    descs.insert(
+        MOTION,
+        TextureDesc {
+            width,
+            height,
+            format: MOTION_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        },
+    );
     descs.insert(
         DEPTH,
         TextureDesc {
@@ -1201,6 +1357,7 @@ fn align_up(value: u32, alignment: u32) -> u32 {
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct FrameUniforms {
     view_projection: [[f32; 4]; 4],
+    previous_view_projection: [[f32; 4]; 4],
     light_view_projection: [[f32; 4]; 4],
     camera_position: [f32; 4],
     exposure: f32,
@@ -1242,7 +1399,11 @@ struct PostUniforms {
     background: [f32; 4],
 }
 
-fn frame_uniforms(frame: &FrameData<'_>, light_space: Option<&LightSpace>) -> FrameUniforms {
+fn frame_uniforms(
+    frame: &FrameData<'_>,
+    light_space: Option<&LightSpace>,
+    previous_view_projection: Mat4,
+) -> FrameUniforms {
     let sun = frame.lights.sun.unwrap_or(DirectionalLightItem {
         direction: Vec3::NEG_Y,
         color: Vec3::ZERO,
@@ -1273,6 +1434,7 @@ fn frame_uniforms(frame: &FrameData<'_>, light_space: Option<&LightSpace>) -> Fr
 
     FrameUniforms {
         view_projection: frame.view_projection.to_cols_array_2d(),
+        previous_view_projection: previous_view_projection.to_cols_array_2d(),
         light_view_projection,
         camera_position: frame.camera_position.extend(1.0).to_array(),
         exposure: EXPOSURE,
@@ -1321,6 +1483,8 @@ struct ObjectUniforms {
     base_color: [f32; 4],
     /// Metallic and roughness factors from the material; the last two are padding.
     factors: [f32; 4],
+    /// The model matrix of the previous frame, or the current one when the object is new.
+    previous_model: [[f32; 4]; 4],
 }
 
 /// The matrix that keeps normals perpendicular to the surface under non-uniform scale.
@@ -1547,9 +1711,11 @@ impl ShadowMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::Vec4Swizzles;
 
     fn item(mesh: u32, layer: i16) -> DrawItem {
         DrawItem {
+            id: u64::from(mesh),
             mesh: MeshId(mesh),
             material: MaterialId(0),
             transform: Mat4::IDENTITY,
@@ -1645,6 +1811,79 @@ mod tests {
             .to_cols_array()
             .iter()
             .all(|value| value.is_finite()));
+    }
+
+    /// The CPU mirror of the motion shader, so the convention can be checked without a GPU.
+    fn motion_vector(
+        current_vp: Mat4,
+        previous_vp: Mat4,
+        current_model: Mat4,
+        previous_model: Mat4,
+        position: Vec3,
+    ) -> glam::Vec2 {
+        let current = current_vp * current_model * position.extend(1.0);
+        let previous = previous_vp * previous_model * position.extend(1.0);
+        if current.w <= 1e-6 || previous.w <= 1e-6 {
+            return glam::Vec2::ZERO;
+        }
+        current.xy() / current.w - previous.xy() / previous.w
+    }
+
+    fn test_view_projection() -> Mat4 {
+        let projection = glam::camera::rh::proj::directx::perspective(
+            45f32.to_radians(),
+            16.0 / 9.0,
+            0.1,
+            100.0,
+        );
+        let view =
+            glam::camera::rh::view::look_at_mat4(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y);
+        projection * view
+    }
+
+    #[test]
+    fn a_still_object_under_a_still_camera_has_an_exactly_zero_vector() {
+        let view_projection = test_view_projection();
+        let model = Mat4::from_translation(Vec3::new(0.5, 0.2, 0.0));
+        let vector = motion_vector(
+            view_projection,
+            view_projection,
+            model,
+            model,
+            Vec3::new(0.0, 0.0, 0.0),
+        );
+
+        assert_eq!(vector, glam::Vec2::ZERO);
+    }
+
+    #[test]
+    fn an_object_that_moved_right_has_a_vector_pointing_right() {
+        let view_projection = test_view_projection();
+        let vector = motion_vector(
+            view_projection,
+            view_projection,
+            Mat4::from_translation(Vec3::new(0.6, 0.0, 0.0)),
+            Mat4::IDENTITY,
+            Vec3::ZERO,
+        );
+
+        assert!(
+            vector.x > 0.0,
+            "expected a rightward vector, got {vector:?}"
+        );
+        assert!(
+            vector.y.abs() < 1e-5,
+            "unexpected vertical motion: {vector:?}"
+        );
+    }
+
+    #[test]
+    fn an_object_with_no_history_gets_a_zero_vector() {
+        let view_projection = test_view_projection();
+        let model = Mat4::from_translation(Vec3::new(1.0, 0.0, 0.0));
+        let vector = motion_vector(view_projection, view_projection, model, model, Vec3::ZERO);
+
+        assert_eq!(vector, glam::Vec2::ZERO);
     }
 
     #[test]

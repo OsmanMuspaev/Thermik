@@ -32,6 +32,7 @@ pub(crate) struct TextureDesc {
 pub(crate) enum PassKind {
     Shadow,
     Scene,
+    Motion,
     Upscale,
     Tonemap,
 }

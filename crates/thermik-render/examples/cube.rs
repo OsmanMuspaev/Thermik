@@ -143,6 +143,7 @@ fn handle(app: &mut App, event: Event) -> Control {
 
             let elapsed = now.duration_since(app.started).as_secs_f32();
             let item = DrawItem {
+                id: 0,
                 mesh: app.mesh,
                 material: app.material,
                 transform: Mat4::from_rotation_y(elapsed * 0.7)

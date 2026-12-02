@@ -270,6 +270,7 @@ fn extract_into(scene: &Scene, items: &mut Vec<DrawItem>) {
             .unwrap_or(DrawLayer::DEFAULT)
             .0;
         items.push(DrawItem {
+            id: entity.id(),
             mesh: instance.mesh,
             material: instance.material,
             transform: global.0,
