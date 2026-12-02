@@ -32,6 +32,41 @@ enum Readback {
     Ready,
 }
 
+/// Names of the passes encoded in the frame being built.
+///
+/// A readback slot owns the batch it was written for, so a late map cannot pick up names from a
+/// later frame. The helper keeps that rule testable without a device.
+#[derive(Default)]
+struct PassNames {
+    current: Vec<&'static str>,
+}
+
+impl PassNames {
+    /// Starts a new frame, forgetting names that were never submitted.
+    fn begin_frame(&mut self) {
+        self.current.clear();
+    }
+
+    /// Adds one pass in the order it was encoded.
+    fn push(&mut self, name: &'static str) {
+        self.current.push(name);
+    }
+
+    /// The most recently encoded pass, used by CPU timings.
+    fn last(&self) -> Option<&'static str> {
+        self.current.last().copied()
+    }
+
+    /// Moves the frame's names into a readback slot.
+    fn move_to(&mut self, destination: &mut Vec<&'static str>) -> bool {
+        if self.current.is_empty() {
+            return false;
+        }
+        *destination = std::mem::take(&mut self.current);
+        true
+    }
+}
+
 /// One readback buffer and the frame whose timestamps it holds.
 ///
 /// The names travel with the buffer they were written for. Keeping them in one list and clearing
@@ -62,8 +97,7 @@ pub(crate) struct PassTimer {
     slots: Vec<Slot>,
     period_ms: f64,
     query_index: u32,
-    /// Names of the passes encoded into the frame being built.
-    frame_names: Vec<&'static str>,
+    names: PassNames,
     cpu_mark: Option<Instant>,
 }
 
@@ -114,7 +148,7 @@ impl PassTimer {
             slots,
             period_ms: f64::from(queue.get_timestamp_period()) / 1e6,
             query_index: 0,
-            frame_names: Vec::new(),
+            names: PassNames::default(),
             cpu_mark: None,
         }
     }
@@ -151,12 +185,12 @@ impl PassTimer {
             slot.state = Readback::Free;
         }
         self.query_index = 0;
-        self.frame_names.clear();
+        self.names.begin_frame();
     }
 
     /// Marks the start of one pass.
     pub(crate) fn begin_pass(&mut self, name: &'static str, encoder: &mut wgpu::CommandEncoder) {
-        self.frame_names.push(name);
+        self.names.push(name);
         match self.mode {
             Mode::CpuEncode => self.cpu_mark = Some(Instant::now()),
             Mode::GpuTimestamp => {
@@ -171,7 +205,7 @@ impl PassTimer {
         match self.mode {
             Mode::CpuEncode => {
                 let duration = self.cpu_mark.expect("begin_pass ran").elapsed();
-                let name = *self.frame_names.last().expect("begin_pass ran");
+                let name = self.names.last().expect("begin_pass ran");
                 stats.record_pass(
                     self.started.elapsed(),
                     name,
@@ -192,7 +226,6 @@ impl PassTimer {
         if self.mode != Mode::GpuTimestamp || self.query_index == 0 {
             return;
         }
-        let names = std::mem::take(&mut self.frame_names);
         let Some(slot) = self
             .slots
             .iter_mut()
@@ -202,6 +235,8 @@ impl PassTimer {
             // dropped rather than written over a buffer whose names would then be wrong.
             return;
         };
+        // The names move with this frame's copy. A later `begin_frame` cannot take them away.
+        self.names.move_to(&mut slot.names);
         let queries = self.queries.as_ref().expect("gpu mode has a query set");
         let resolved = self
             .resolved
@@ -212,7 +247,6 @@ impl PassTimer {
         // completes before the next frame resolves into the same buffer.
         encoder.resolve_query_set(queries, range, resolved, 0);
         encoder.copy_buffer_to_buffer(resolved, 0, &slot.buffer, 0, self.query_index as u64 * 16);
-        slot.names = names;
         slot.elapsed = self.started.elapsed();
         slot.state = Readback::Pending(Arc::new(AtomicBool::new(false)));
         slot.needs_map = true;
@@ -245,5 +279,37 @@ impl PassTimer {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_readback_keeps_the_names_of_its_own_frame() {
+        let mut names = PassNames::default();
+        names.begin_frame();
+        names.push("shadow");
+        names.push("scene");
+        let mut late_slot = Vec::new();
+        assert!(names.move_to(&mut late_slot));
+
+        // The next frame starts before the readback arrives.
+        names.begin_frame();
+        names.push("upscale");
+
+        assert_eq!(late_slot, vec!["shadow", "scene"]);
+        assert_eq!(names.last(), Some("upscale"));
+    }
+
+    #[test]
+    fn a_frame_without_passes_does_not_overwrite_a_slot() {
+        let mut names = PassNames::default();
+        let mut slot = vec!["earlier"];
+        names.begin_frame();
+
+        assert!(!names.move_to(&mut slot));
+        assert_eq!(slot, vec!["earlier"]);
     }
 }

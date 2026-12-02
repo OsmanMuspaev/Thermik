@@ -34,9 +34,10 @@ Numbers are only comparable when they are taken the same way. Every recorded mea
 2. **Build** — `--release` (debug builds are never reported), commit hash, feature flags.
 3. **Run** — scene, resolution, window mode, and whether the app had focus.
 4. **Method** — at least three runs; report the median, not the best. Discard the first second
-   after load, which includes shader compilation and asset upload. A run counts only if its frames
-   reached the display, and the `presented N/M` count that `THERMIK_BENCH` prints is part of the
-   result: a run that presented nothing timed the loop, not a frame.
+   after load, which includes shader compilation and asset upload. A run counts only if at least
+   three presented intervals survived that warmup, and the `presented N/M` count that
+   `THERMIK_BENCH` prints is part of the result: a run with fewer intervals prints `nothing
+   measured`, and a run that presented nothing timed the loop, not a frame.
 5. **Result** — average frame rate **and** the share of frames over the target time. An average
    alone hides stutter.
 

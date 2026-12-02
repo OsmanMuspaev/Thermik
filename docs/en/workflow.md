@@ -276,6 +276,10 @@ window that was left behind. The three panel runs are there because the panel ch
 graph and the format of the pass that writes the final image; v0.5.0 passed every other check and
 aborted on the first frame with the panel open.
 
+A benchmark is a measurement only when it prints `presented N/M` with at least three intervals
+after the warmup. With fewer, `THERMIK_BENCH` says `nothing measured` instead of printing a
+median of two frames.
+
 ## Branch protection
 
 Set once the repository is on a remote:
