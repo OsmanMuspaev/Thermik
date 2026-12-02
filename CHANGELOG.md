@@ -8,9 +8,13 @@ A release is cut by merging `dev` into `main` with a merge commit and tagging it
 [workflow](docs/en/workflow.md#releases). Entries are written by hand from the `feat` and `fix`
 commits since the previous tag, in terms of what a user can see — not in terms of tasks done.
 
-**Current milestone:** M5 — Diagnostics. See [roadmap](docs/en/roadmap.md).
+**Current milestone:** M6 — Automatic tuning. See [roadmap](docs/en/roadmap.md).
 
 ## [Unreleased]
+
+Nothing yet.
+
+## [0.5.0] - 2026-12-02
 
 ### Added
 
