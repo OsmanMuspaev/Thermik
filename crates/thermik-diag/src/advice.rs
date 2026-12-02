@@ -38,7 +38,7 @@ pub fn advice(stats: &FrameStats) -> Vec<String> {
 }
 
 fn instancing(stats: &FrameStats, counts: &FrameCounts) -> Option<String> {
-    if counts.draw_call_count < MANY_DRAW_CALLS {
+    if counts.automation_enabled || counts.draw_call_count < MANY_DRAW_CALLS {
         return None;
     }
     let (name, objects) = stats
@@ -47,7 +47,8 @@ fn instancing(stats: &FrameStats, counts: &FrameCounts) -> Option<String> {
         .max_by_key(|(_, count)| **count)
         .filter(|(_, count)| **count >= 2)?;
     Some(format!(
-        "{objects} objects use {name} and are drawn one by one; instancing arrives in M6"
+        "{objects} objects use {name} and are drawn one by one while automation is off; \
+         remove .manual() to instance them"
     ))
 }
 
@@ -77,11 +78,11 @@ fn point_lights(counts: &FrameCounts) -> Option<String> {
 }
 
 fn culling(counts: &FrameCounts) -> Option<String> {
-    if counts.object_count < MANY_OBJECTS {
+    if counts.automation_enabled || counts.object_count < MANY_OBJECTS {
         return None;
     }
     Some(format!(
-        "{} objects are submitted every frame; culling and LOD arrive in M6",
+        "{} objects are submitted every frame with culling and LOD off; remove .manual()",
         counts.object_count
     ))
 }
@@ -161,7 +162,7 @@ mod tests {
             .any(|line| line.contains("40 objects use tree.glb")));
         assert!(lines
             .iter()
-            .any(|line| line.contains("instancing arrives in M6")));
+            .any(|line| line.contains("remove .manual() to instance them")));
     }
 
     #[test]
@@ -208,6 +209,22 @@ mod tests {
 
         let lines = advice(&stats);
         assert!(lines.iter().any(|line| line.contains("5000 objects")));
-        assert!(lines.iter().any(|line| line.contains("LOD arrive in M6")));
+        assert!(lines.iter().any(|line| line.contains("remove .manual()")));
+    }
+
+    #[test]
+    fn enabled_automation_does_not_advise_turning_itself_on() {
+        let mut stats = stats();
+        let mut counts = *stats.counts();
+        counts.draw_call_count = 3000;
+        counts.object_count = 5000;
+        counts.automation_enabled = true;
+        stats.set_counts(counts);
+        let mut models = HashMap::new();
+        models.insert("tree.glb".to_string(), 40);
+        stats.set_model_counts(models);
+
+        let lines = advice(&stats).join("\n");
+        assert!(!lines.contains(".manual()"));
     }
 }

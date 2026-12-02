@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use crate::decision::DecisionLog;
+
 /// Durations kept for one measurement: two seconds at 60 Hz.
 pub const WINDOW_CAPACITY: usize = 120;
 
@@ -157,8 +159,22 @@ pub struct FrameCounts {
     pub triangle_count: usize,
     /// Point lights that reached the shader.
     pub point_light_count: usize,
+    /// Whether automatic decisions were enabled for this frame.
+    pub automation_enabled: bool,
+    /// Target frame rate in frames per second, whether or not automation is on.
+    pub target_fps: f32,
     /// Render scale from `THERMIK_SCALE`.
     pub frame_scale: f32,
+    /// Side length of the directional shadow map, in texels.
+    pub shadow_size: u32,
+    /// Objects skipped by the camera frustum.
+    pub culled_object_count: usize,
+    /// Objects drawn through an instance batch.
+    pub instanced_object_count: usize,
+    /// Instance draws used by the frame.
+    pub batch_count: usize,
+    /// Objects drawn with generated simplified geometry.
+    pub simplified_object_count: usize,
     /// Width of the scene targets.
     pub render_width: u32,
     /// Height of the scene targets.
@@ -180,6 +196,7 @@ pub struct FrameStats {
     frame_time: SampleWindow,
     counts: FrameCounts,
     model_counts: HashMap<String, usize>,
+    decisions: DecisionLog,
 }
 
 impl FrameStats {
@@ -259,6 +276,21 @@ impl FrameStats {
     /// The same counts, mutable so the facade can fill them without an extra allocation.
     pub fn model_counts_mut(&mut self) -> &mut HashMap<String, usize> {
         &mut self.model_counts
+    }
+
+    /// Recent automation decisions, oldest first.
+    pub fn decisions(&self) -> &DecisionLog {
+        &self.decisions
+    }
+
+    /// Adds one decision to this application's log.
+    pub fn record_decision(&mut self, decision: crate::Decision) {
+        self.decisions.push(decision);
+    }
+
+    /// Clears the decision log, which manual mode does once at startup.
+    pub fn clear_decisions(&mut self) {
+        self.decisions.clear();
     }
 
     /// Full frame intervals after warmup.
@@ -405,5 +437,21 @@ mod tests {
 
         assert_eq!(first.stage(FrameStage::Input).len(), 1);
         assert!(second.stage(FrameStage::Input).is_empty());
+    }
+
+    #[test]
+    fn two_instances_do_not_share_decisions() {
+        let mut first = FrameStats::new();
+        let second = FrameStats::new();
+        first.record_decision(crate::Decision {
+            frame: 1,
+            feature: "quality".to_string(),
+            reason: "sustained overrun".to_string(),
+            before: "scale 1.00".to_string(),
+            after: "scale 0.85".to_string(),
+        });
+
+        assert!(!first.decisions().is_empty());
+        assert!(second.decisions().is_empty());
     }
 }
