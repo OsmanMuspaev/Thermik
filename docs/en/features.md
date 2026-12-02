@@ -7,29 +7,39 @@ of them is considered done because it compiles.
 
 ## Automatic performance tuning
 
-The engine turns on optimisations the developer may not know about.
+The engine turns on optimisations the developer did not ask for, and explains each one.
 
 | Mechanism | What it does | Example |
 | --- | --- | --- |
-| Instancing | Identical objects are drawn in one call | 100 trees → 1 draw call instead of 100 |
-| Culling | Skips what is outside the frustum or fully occluded | Objects behind the camera are skipped |
-| LOD | Distant objects are drawn simplified | A tree on the horizon with few polygons |
-| Adaptive quality | Adjusts resolution and shadows to the target frame rate | Frame overruns → render resolution drops |
-| Device detection | Different starting settings for weak and strong Macs | |
+| Instancing | Extracted objects with the same mesh, material and layer share one draw call; each instance keeps its own model, normal matrix and previous model in the instance buffer | 100 trees → 1 draw call instead of 100 |
+| Frustum culling | Six planes from the unjittered view-projection reject world-space AABBs; a culled object enters no batch, shadow pass or motion pass | Objects behind the camera are skipped |
+| LOD | Screen coverage from the real projection chooses the full mesh or a generated coarse box; hysteresis stops flicker at the boundary | A tree on the horizon uses fewer triangles |
+| Adaptive quality | A median frame time above the target steps the render scale and shadow budget through 1.0/0.85/0.67 and 2048/1024/512 | Frame overruns → render resolution drops |
+| Device detection | Different starting settings for weak and strong Macs | Not implemented; do not assume it exists |
 
 Conditions without which it does not work:
 
 - the engine sees how a frame spends its time (see the diagnostics overlay), otherwise there is
   nothing to decide on;
-- every decision is logged and visible;
-- every decision can be turned off.
+- every decision is logged with a human-readable reason and the before/after state;
+- `manual()` turns off all of it, not just adaptive quality.
+
+The decision log belongs to the `App`, not to global state. Culling, instancing and LOD are
+aggregated once per frame, so `culled 176 of 3001` and `2825 objects in 2 draws` appear as single
+lines. Quality changes carry their measured median, the target budget and the new scale and
+shadow budget. Manual mode writes nothing to the log because it makes no decisions.
+
+`THERMIK_SCALE` is a manual fix of the render scale: when it is set, automatic quality still
+manages the shadow budget but never changes the scale. `.auto_lod(false)` opts one model out of
+LOD so a hero object keeps its silhouette.
 
 **Risk:** automation can get it wrong — for example simplify the main character. Hence the
-override and the transparency requirements.
+override, the log and the off switch, which are part of the feature rather than polish.
 
 **Done when:** on the same scene, with no manual tuning, the engine gives a noticeably better
 frame rate than the same scene with automation disabled; the difference is measured and recorded
-in [metrics](metrics.md).
+in [metrics](metrics.md#recorded-measurements). On the 3000-object reference scene the median is
+16.65 ms with automation and 48.13 ms without it.
 
 ## Clear errors and hints
 
@@ -73,15 +83,15 @@ default. Every row has a test that checks the message, not the internal error ty
   each as a median and a maximum in milliseconds;
 - CPU encode or GPU timestamp time of every graph pass in milliseconds, with the source printed
   next to it: `gpu` or `cpu encode`;
-- draw calls, objects, triangles, point lights and the render scale with the render and output
-  sizes;
-- the automation state, honestly `off - M6 not in this build`;
-- advice lines derived from those numbers, prefixed with `>`.
+- draw calls, objects, triangles, point lights, the render scale and the shadow budget;
+- automation mode, target FPS, culling/instancing/LOD counters and the last decisions;
+- advice lines derived from the numbers, prefixed with `>`.
 
-Advice only appears when the data supports it: repeated models with many draw calls suggest
-instancing in M6 and name the model; a median over the 60 Hz budget at `THERMIK_SCALE=1.0`
-suggests `THERMIK_SCALE=0.67`; a real point-light counter suggests reducing it; a large object
-count mentions culling and LOD in M6. With no supporting data the panel prints no advice.
+Advice only appears when the data supports it: repeated models with many draw calls in manual
+mode name the model and suggest removing `.manual()`; a median over the 60 Hz budget at
+`THERMIK_SCALE=1.0` suggests `THERMIK_SCALE=0.67`; a real point-light counter suggests reducing
+it; a large object count in manual mode mentions culling and LOD. With automation on, the panel
+shows the decisions themselves instead of advice to turn automation on.
 
 The panel is a pass of the graph, not a branch in the scene shader. When it is open the final pass
 writes linear colour into `COMPOSED` and the overlay pass reads it and writes the sRGB surface.

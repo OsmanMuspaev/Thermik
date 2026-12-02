@@ -45,7 +45,9 @@ going pure black. There is no image-based lighting in M3.
 
 ### Shadows
 
-One 2048 by 2048 depth map, drawn in a depth-only pass. The light camera is an orthographic
+A square depth map, drawn in a depth-only pass. In M4 its size was fixed at 2048; since M6 the
+budget is automatic and steps through 2048, 1024 and 512 texels per side. `manual()` forces it
+back to 2048. The light camera is an orthographic
 projection fitted to the bounds of the extracted objects, not to a fixed box, so the map follows
 the scene. Casters are pushed into the surface along their normal by two shadow texels before
 projection: a depth bias alone cannot remove acne without detaching an object from its own shadow.
@@ -100,13 +102,14 @@ to the graph.
 The frame is a flat list of passes. Each pass declares the targets it reads and writes; the graph
 checks that every input has a writer and orders the passes so a producer runs before its readers.
 The list is small on purpose: shadow, scene, motion, upscale, tone map, plus one debug pass when
-asked. There is no automatic synchronisation beyond what `wgpu` requires, no async compute and no
-culling.
+asked. There is no automatic synchronisation beyond what `wgpu` requires and no async compute.
+Frustum culling happens before the graph: the renderer only sees the objects that survived it.
 
 Transient targets live in a pool keyed by their description: size, format and usage. A frame asks
 for a target by name, the pool returns a free texture with the same shape or creates one, and the
-texture survives into the next frame. Nothing in the frame loop creates a target per frame. The
-shadow map is not pooled: it is 2048 square regardless of the window.
+texture survives into the next frame. Nothing in the frame loop creates a target per frame. A
+scale change reuses the targets of that scale on later frames. The shadow map is not pooled: it is
+recreated only when the automatic budget changes, not when the window resizes.
 
 A pass that reads a target nobody writes fails with an error naming the pass and the target,
 instead of drawing a black frame. Two writers for one target and a dependency cycle are errors for
@@ -162,9 +165,11 @@ object under a still camera produces exactly zero, and an object moving right pr
 X.
 
 Static geometry reprojects with the previous view-projection. A moving object also uses its
-previous model matrix, which the renderer keeps per object id next to the extracted data and
-updates after the frame is submitted. An object seen for the first time, or one that skipped a
-frame, uses its current matrix, so its vector is zero rather than a stale value from the buffer.
+previous model matrix, which the renderer keeps per object id in the instance buffer and updates
+after the frame is submitted. Instancing does not merge histories: every instance keeps its own
+model and previous model, so shadows and vectors are computed per object rather than once for the
+batch. An object seen for the first time, or one that skipped a frame, uses its current matrix,
+so its vector is zero rather than a stale value from the buffer.
 A resize clears the history, because the old matrices describe a different image.
 
 Neither matrix carries the jitter. The motion pass uses the unjittered projection; with the
@@ -190,14 +195,54 @@ the stability.
 ## Reduced resolution and the upscale placeholder (M4)
 
 `THERMIK_SCALE` sets the fraction; 1.0 is the default. The render target is
-`max(1, round(output * scale))`; depth and motion follow it, and the shadow map stays 2048. The
-projection keeps the output aspect, so changing the scale does not reframe the scene.
+`max(1, round(output * scale))`, and depth and motion follow it. Setting the variable is a
+manual fix: automatic quality still manages the shadow budget but never changes the scale. With
+no variable set, M6 steps the scale through 1.0, 0.85 and 0.67. The projection keeps the output
+aspect, so changing the scale does not reframe the scene.
 
 The placeholder upscale is bilinear. It samples at `frag_coord / output_size`, which lands exactly
 on texel centres when the sizes match and on the correct continuous position otherwise; adding
 half a source texel is the usual cause of a picture that drifts at a non-integer scale. This is a
 placeholder, not an upscaler: at 0.67 the image is softer and slightly more stepped, and that is
 expected until M7 adds temporal accumulation.
+
+## Automatic draw reduction (M6)
+
+Three passes run over the objects the facade extracted, before `FrameData` reaches the renderer.
+
+**Instancing.** Objects are grouped by `(mesh, material, layer)`; each group becomes one draw
+with `instance_count`. The renderer writes model, normal matrix and previous model into a storage
+buffer of instance data, and the vertex stage reads them through `instance_index`. Entity ids are
+not part of the grouping key: they remain the keys of the previous-model history. The shadow and
+motion passes iterate the same batches, so every instance casts its own shadow and gets its own
+vector.
+
+**Frustum culling.** Six planes come from the unjittered view-projection, so the sub-pixel jitter
+cannot move an object across a plane between passes. The box tested is the world-space AABB stored
+once in `MeshData` and transformed by the object's global matrix; no frame walks vertices to find
+bounds. A rejected object enters no batch, no shadow pass and no motion pass.
+
+**LOD.** Screen coverage is the rectangle of the eight projected AABB corners, from the real
+view-projection and the object's transform. Full geometry stays until coverage drops below the
+first threshold and returns only above the second, so an object on the boundary does not flicker.
+Meshes with fewer than 24 triangles are not simplified. The coarse mesh is a box generated from
+the mesh's own bounds, not an external asset. `auto_lod(false)` keeps a model at full detail.
+
+## Adaptive quality (M6)
+
+The controller reads the median of presented frame intervals after the one-second warmup. It
+uses discrete steps rather than invented continuous optima:
+
+| Level | Render scale | Shadow budget |
+| --- | --- | --- |
+| 0 | 1.0 | 2048 |
+| 1 | 0.85 | 1024 |
+| 2 | 0.67 | 512 |
+
+A sustained median above the target steps down; a sustained surplus steps back up. Short bursts
+and frames inside the hysteresis band change nothing. `App::target_fps(fps)` sets the target in
+frames per second, 60 by default. `manual()` disables the controller and forces the shadow budget
+to 2048; it also disables instancing, culling and LOD, so the log stays empty.
 
 ## Debug views (M4)
 

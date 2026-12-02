@@ -193,17 +193,25 @@ would fail if names were cleared globally. The 1 ms limit remains unconfirmed, a
 **Goal:** the feature the project exists for. The engine turns on optimisations the developer did
 not ask for, and can explain each one.
 
-- [ ] Instancing for identical meshes
-- [ ] Frustum culling
-- [ ] LOD selection from screen coverage, with a per-object override
-- [ ] Adaptive quality: resolution and shadow budget against a target frame rate
-- [ ] Per-decision log, visible in the overlay
-- [ ] One switch that turns the whole thing off
-- [ ] Benchmark comparing automation on and off on the reference scenes
+- [x] Instancing for identical meshes
+- [x] Frustum culling
+- [x] LOD selection from screen coverage, with a per-object override
+- [x] Adaptive quality: resolution and shadow budget against a target frame rate
+- [x] Per-decision log, visible in the overlay
+- [x] One switch that turns the whole thing off
+- [x] Benchmark comparing automation on and off on the reference scenes
 
 **Exit criteria:** the difference between automation on and off on the reference scenes is
 measured and recorded in [metrics](metrics.md); every decision appears in the log; `manual()`
 disables everything.
+
+**Closed in v0.6.0.** The engine groups identical objects into instance draws, culls by the
+camera frustum, switches distant objects to generated coarse geometry and steps the render scale
+and shadow budget against a target frame rate. Every step is written to the F3 log with the
+reason and the before/after state. `manual()` removes all of it, including adaptive resolution
+and the shadow budget, and leaves the log empty. The 3000-object reference scene measures a
+16.65 ms median with automation and 48.13 ms without it; the three runs per state and their
+presented counts are in [metrics](metrics.md#recorded-measurements).
 
 **What goes wrong here:** automation that silently degrades the main character. Hence the
 override, the log and the off switch — they are part of the feature, not polish.

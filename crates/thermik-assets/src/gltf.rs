@@ -246,7 +246,7 @@ fn import_meshes(
                 .collect();
 
             let id = MeshId(meshes.len() as u32);
-            meshes.push(MeshData { vertices, indices });
+            meshes.push(MeshData::new(vertices, indices));
             mesh_ids.insert((mesh.index(), primitive.index()), id);
         }
     }

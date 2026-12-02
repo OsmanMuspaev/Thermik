@@ -53,6 +53,7 @@ Where a number is stored, it goes next to the benchmark that produced it, so it 
 | Frame time — `many_lights` at `THERMIK_SCALE=1.0` | Median 16.65 ms (60.0 fps) across three complete runs, average 60.0 fps; 48.68–49.91% of intervals over 16.67 ms and 0.00% over 25 ms | Apple M5, integrated GPU, 24 GB, macOS 27.2.1 | `--release`, commit `3f44f3b`, no feature flags | `THERMIK_FRAMES=1200 THERMIK_BENCH=1 cargo run --release --example many_lights`; window 1280×720, kept above other applications, display awake; first second discarded; three runs, each waited for the display |
 | Frame time — `many_lights` at `THERMIK_SCALE=0.67` | Median 16.65 ms (60.0 fps) across three complete runs, average 60.0 fps; 47.76–49.96% of intervals over 16.67 ms and 0.00% over 25 ms | Apple M5, integrated GPU, 24 GB, macOS 27.2.1 | `--release`, commit `3f44f3b`, no feature flags | the same command with `THERMIK_SCALE=0.67`; six attempts, three waited for the display, two measured the loop because the window stopped waiting for vertical sync, and one ended inside the warmup |
 | Overlay overhead — `many_lights` | Median difference 0.01 ms (off 16.66 ms, on 16.67 ms) across three runs per state; every run presented 1199 of 1200 frames. Both states sit on the 60 Hz refresh, so the difference is the rounding of that interval and does not measure the panel | Apple M5, integrated GPU, 24 GB, macOS 27.2.1 | `--release`, commit `c6eafc8`, no feature flags | `THERMIK_FRAMES=1200 THERMIK_BENCH=1 ./target/release/examples/many_lights`, with and without `THERMIK_OVERLAY=1`; three runs each, window 1280×720 kept above other applications, display awake, first second discarded; 0.00% of frames over 25 ms in all six runs |
+| Automation on/off — `auto_tuning`, 3000 objects | On: median 16.65 ms (60.0 fps), average 60.0–60.1 fps, 45.31–53.23% of intervals over 16.67 ms and 0.00% over 25 ms; 119/120 presented in each run. Off: median 48.13 ms (20.8 fps), average 20.7–20.8 fps, 100.00% over both 16.67 ms and 25 ms; presented 119/120, 119/120 and 120/121 | Apple M5, integrated GPU, 24 GB, macOS 27.2.1 | `--release`, commit `71dcb43`, no feature flags | `THERMIK_FRAMES=120 THERMIK_BENCH=1 ./target/release/examples/auto_tuning`, with and without `THERMIK_MANUAL=1`; three runs per state, default `THERMIK_OBJECT_COUNT=3000`, window 1280×720 kept above other applications, display awake, first second discarded |
 
 The startup spread is the cold start: the first run of a session takes about 700 ms, every later
 one about 260 ms. The median is reported, as the protocol asks.
@@ -97,6 +98,16 @@ past its slot — no frame in any run took longer than 25 ms — so its cost is 
 interval, not below 1 ms. The 1 ms limit in [roadmap](roadmap.md) is not demonstrated by this
 measurement and is not claimed here; a method that resolves it needs a frame that is not waiting
 for vertical sync, which the engine has no switch for yet.
+
+The automation row is the first A/B pair that does not sit on the refresh interval in both
+states. At 600 objects both states measured 16.6 ms, so the default scene was raised to 3000
+objects rather than reporting a difference that was not there. With automation on, the engine
+culls 176 objects behind the camera, draws the remaining 2825 identical toruses in one instance
+call plus one call for the floor, and stays at the 60 Hz refresh. With `THERMIK_MANUAL=1` every
+object is drawn on its own in three geometry passes and the median misses two refresh slots.
+The share over 16.67 ms in the on state is jitter around vertical sync; the share over 25 ms is
+the meaningful one and stays at zero. The two states differ by 31.48 ms of median frame time,
+which is this machine and this scene, not a promise for other scenes.
 
 The size row waits for the empty application that M10 defines; measuring an example binary would
 answer a different question.

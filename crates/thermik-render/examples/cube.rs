@@ -155,13 +155,13 @@ fn handle(app: &mut App, event: Event) -> Control {
                     * Mat4::from_rotation_x(elapsed * 0.3),
                 layer: 0,
             };
-            let frame = FrameData {
-                view_projection: app.camera.view_projection(app.renderer.aspect()),
-                camera_position: app.camera.eye(),
-                near: app.camera.near(),
-                far: app.camera.far(),
-                items: std::slice::from_ref(&item),
-                lights: Lights {
+            let frame = FrameData::new(
+                app.camera.view_projection(app.renderer.aspect()),
+                app.camera.eye(),
+                app.camera.near(),
+                app.camera.far(),
+                std::slice::from_ref(&item),
+                Lights {
                     sun: Some(DirectionalLightItem {
                         direction: Vec3::new(-0.4, -1.0, -0.3).normalize(),
                         color: Vec3::ONE,
@@ -169,7 +169,7 @@ fn handle(app: &mut App, event: Event) -> Control {
                     }),
                     points: &[],
                 },
-            };
+            );
             if let Err(error) = app.renderer.render(&frame, &mut app.stats, None) {
                 eprintln!("{error}");
                 return Control::Exit;
@@ -288,5 +288,5 @@ fn cube() -> MeshData {
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
-    MeshData { vertices, indices }
+    MeshData::new(vertices, indices)
 }

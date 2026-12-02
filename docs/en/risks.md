@@ -14,6 +14,9 @@
 | The license is not OSI-approved | Some companies and developers refuse non-open-source licenses outright, whatever the terms | Publish a plain-language [licensing](licensing.md) page; if adoption stalls for this reason, reconsider the license before blaming the product |
 | Floating point and replay | Non-reproducibility between machines | Promise reproducibility on one machine only |
 | The scope is large for one person | Burnout, unfinished project | Small stages with a visible result; do not start the next before the current one is done |
+| Generated LOD changes a silhouette | A hero object looks wrong at a distance | `auto_lod(false)`, hysteresis, and a human check of the reference scene; the coarse mesh is a box from the mesh's own bounds |
+| Quality levels are chosen, not measured optima | A developer treats 0.85 or 1024 as a recommendation | [rendering](rendering.md#adaptive-quality-m6) calls them starting steps; the controller uses a measured median and a target FPS |
+| The reference scene is synthetic | A real game may not show the same on/off difference | The measurement records machine, commit, object count and presented frames; [metrics](metrics.md#recorded-measurements) does not generalise it |
 
 ### Reading the risks
 
@@ -21,6 +24,12 @@ The two that actually decide the outcome are the first and the last. A too-broad
 project that stalls are the same failure seen from different ends. The rest are technical and have
 known answers; these two are about discipline, and discipline is what the [roadmap](roadmap.md)
 and the stage exit criteria exist to enforce.
+
+M6 adds a narrower trust risk: the engine may make a change the developer did not ask for. The
+decision log, the per-object LOD override and `manual()` address it directly. At 600 objects the
+on/off benchmark showed no difference because both states sat on vertical sync, so the default
+scene was made heavier before a result was published. The earlier 1 ms overlay limit is still
+unconfirmed; M6 does not claim it.
 
 ## Open questions
 

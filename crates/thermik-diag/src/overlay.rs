@@ -51,14 +51,35 @@ pub fn lines(stats: &FrameStats) -> Vec<String> {
     result.push(format!("triangles      {}", counts.triangle_count));
     result.push(format!("point lights   {}", counts.point_light_count));
     result.push(format!(
-        "scale {:.2}  render {}x{}  output {}x{}",
-        counts.frame_scale,
-        counts.render_width,
-        counts.render_height,
-        counts.output_width,
-        counts.output_height
+        "render {}x{}  output {}x{}",
+        counts.render_width, counts.render_height, counts.output_width, counts.output_height
     ));
-    result.push("automation off - M6 not in this build".to_string());
+    let mode = if counts.automation_enabled {
+        "auto"
+    } else {
+        "manual"
+    };
+    result.push(format!(
+        "automation {mode}  target {:.1} fps  scale {:.2}  shadow {}",
+        counts.target_fps, counts.frame_scale, counts.shadow_size
+    ));
+    result.push(format!(
+        "culled {}  instanced {} in {} calls  lod simplified {}",
+        counts.culled_object_count,
+        counts.instanced_object_count,
+        counts.batch_count,
+        counts.simplified_object_count
+    ));
+    if counts.automation_enabled {
+        result.push("decisions:".to_string());
+        if stats.decisions().is_empty() {
+            result.push("  none yet".to_string());
+        } else {
+            for decision in stats.decisions().entries() {
+                result.push(format!("  {}", decision.format()));
+            }
+        }
+    }
 
     for suggestion in advice(stats) {
         result.push(format!("> {suggestion}"));
@@ -70,6 +91,7 @@ pub fn lines(stats: &FrameStats) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::stats::{FrameCounts, TimingSource};
+    use crate::Decision;
     use std::time::Duration;
 
     fn populated() -> FrameStats {
@@ -96,7 +118,14 @@ mod tests {
             object_count: 7,
             triangle_count: 900,
             point_light_count: 3,
+            automation_enabled: true,
+            target_fps: 60.0,
             frame_scale: 1.0,
+            shadow_size: 2048,
+            culled_object_count: 10,
+            instanced_object_count: 6,
+            batch_count: 2,
+            simplified_object_count: 1,
             render_width: 1280,
             render_height: 720,
             output_width: 1280,
@@ -128,7 +157,32 @@ mod tests {
         assert!(text.contains("draw calls     0"));
         assert!(text.contains("objects        0"));
         assert!(text.contains("triangles      0"));
-        assert!(text.contains("automation off - M6 not in this build"));
+        assert!(text.contains("automation manual"));
+        assert!(text.contains("target"));
+        assert!(text.contains("shadow"));
+    }
+
+    #[test]
+    fn auto_mode_shows_recent_decisions_and_manual_mode_does_not() {
+        let mut stats = populated();
+        stats.record_decision(Decision {
+            frame: 7,
+            feature: "quality".to_string(),
+            reason: "median frame 28.40 ms over the budget".to_string(),
+            before: "scale 1.00, shadow 2048".to_string(),
+            after: "scale 0.85, shadow 1024".to_string(),
+        });
+        let auto = lines(&stats).join("\n");
+        assert!(auto.contains("automation auto"));
+        assert!(auto.contains("f7 quality"));
+        assert!(auto.contains("scale 1.00, shadow 2048 -> scale 0.85, shadow 1024"));
+
+        let mut counts = *stats.counts();
+        counts.automation_enabled = false;
+        stats.set_counts(counts);
+        let manual = lines(&stats).join("\n");
+        assert!(manual.contains("automation manual"));
+        assert!(!manual.contains("decisions:"));
     }
 
     #[test]
