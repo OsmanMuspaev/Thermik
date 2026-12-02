@@ -118,6 +118,24 @@ THERMIK_DEBUG=motion cargo run --example load_model
 At `0.67` the image is softer and slightly more stepped than at `1.0`. That is the placeholder for
 the upscaler of M7, not an upscaler: temporal accumulation arrives with it.
 
+## Diagnostics overlay
+
+Press **F3** in any example to open the diagnostics panel; press it again to close it. The panel
+starts closed and no source change is needed — the ten-line `load_model` example works as it is.
+
+The panel shows the CPU time of the `input`, `update`, `extract` and `render` stages, the full
+frame interval, and the time of every render graph pass. Each pass carries its source: `gpu` for a
+real timestamp pair on an adapter that can write one, or `cpu encode` for the time spent encoding
+the pass on the CPU. The two are never mixed into one column. On this machine the adapter advertises
+`TIMESTAMP_QUERY` but not the encoder feature needed to write it, so the panel honestly shows
+`cpu encode`; the evidence and the reasoning are in [rendering](docs/en/rendering.md#gpu-timing-on-macos).
+
+Under the timings are draw calls, objects, triangles, point lights, the render scale and sizes, the
+automation state `off - M6 not in this build`, and advice derived from the measured numbers. The
+panel is a pass of the graph, not a branch in the scene shader. For an A/B run,
+`THERMIK_OVERLAY=1` starts with it open; its measured overhead is in
+[metrics](docs/en/metrics.md#recorded-measurements).
+
 ## Contributing
 
 Read [workflow](docs/en/workflow.md) before opening a branch. Short version: work happens in

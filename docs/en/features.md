@@ -49,22 +49,50 @@ Covered first:
 - shader error with a line number and a readable description;
 - texture too large for the device.
 
+The catalogue is split into the cases that produce an error and the one that is closed by a
+default. Every row has a test that checks the message, not the internal error type.
+
+| Error | Type | Test | What the engine now says |
+| --- | --- | --- | --- |
+| No camera | `SceneError::NoCamera`, in `thermik-core/src/scene.rs` | `missing_camera_produces_an_actionable_error` | The scene has no camera, so there is nothing to show; add `scene.add(camera())`. |
+| No light | No error: `prepare` inserts a default sun | `a_scene_without_lights_gets_the_default_sun` | Nothing is said, because the scene is lit; the case is closed by the default, not by a message. |
+| Model file not found | `AssetError::NotFound`, in `thermik-assets/src/error.rs` | `a_missing_file_names_the_path_that_was_searched` and `a_missing_model_is_reported_before_the_window_opens` | The requested model was not found, names the absolute path searched and says to check it. |
+| Texture file not found | `AssetError::Texture`: the glTF reader's plain I/O error, wrapped with the image URI | `a_missing_external_texture_names_the_image_and_the_model` | Names the texture URI and the model, says the external image is missing, and tells you where to put it. |
+| Unsupported surface format | `RendererError::NoFormat` / `NoSrgbFormat`, in `thermik-render/src/renderer.rs` | `an_unsupported_surface_format_answer_has_all_three_parts` | Names the missing format, explains why the picture cannot be encoded once, and says to report the adapter. |
+| Shader error with a line number | `RendererError::Shader`, formatted by `format_shader_error` inside a validation error scope | `a_shader_error_names_the_line_and_the_next_step` and `a_shader_error_without_a_line_does_not_invent_one` | Quotes the compiler, names the line when it has one, and says to fix that line; no process abort. |
+| Texture too large for the device | `RenderError::TextureTooLarge`, checked against `device.limits().max_texture_dimension_2d` before upload | `the_texture_limit_is_checked_before_upload` and `an_oversized_texture_message_names_size_and_limit` | Names the slot, the requested size and the device limit, and says to downscale the image. |
+
 **Done when:** every error in the list has a test that checks the message.
 
 ## "Why is it slow" overlay
 
-One key opens a panel showing:
+**F3** opens the panel; it starts closed and F3 closes it again. No new public call is needed, so
+`load_model` is unchanged. The panel shows:
 
-- time spent per render pass and per logic stage;
-- draw call, object and triangle counts;
-- what automatic tuning is currently doing;
-- advice in plain language, for example: "5000 objects are drawn one by one, enable instancing
-  for model X".
+- CPU time of the `input`, `update`, `extract` and `render` stages, and the full frame interval,
+  each as a median and a maximum in milliseconds;
+- CPU encode or GPU timestamp time of every graph pass in milliseconds, with the source printed
+  next to it: `gpu` or `cpu encode`;
+- draw calls, objects, triangles, point lights and the render scale with the render and output
+  sizes;
+- the automation state, honestly `off - M6 not in this build`;
+- advice lines derived from those numbers, prefixed with `>`.
 
-The basis is GPU and CPU timing per render graph pass.
+Advice only appears when the data supports it: repeated models with many draw calls suggest
+instancing in M6 and name the model; a median over the 60 Hz budget at `THERMIK_SCALE=1.0`
+suggests `THERMIK_SCALE=0.67`; a real point-light counter suggests reducing it; a large object
+count mentions culling and LOD in M6. With no supporting data the panel prints no advice.
 
-**Verify:** the accuracy and overhead of GPU timestamps on Metal through `wgpu`. Timestamp query
-support depends on the device and the driver.
+The panel is a pass of the graph, not a branch in the scene shader. When it is open the final pass
+writes linear colour into `COMPOSED` and the overlay pass reads it and writes the sRGB surface.
+When it is closed the graph is exactly as in M4. The text uses a built-in 5 by 7 ASCII atlas and
+one quad pass, with no new dependency.
+
+The overhead is recorded in [metrics](metrics.md#recorded-measurements): a median difference of
+0.01 ms of full frame time across three runs per state, under the 1 ms limit. That is a difference
+of the whole frame as the benchmark times it, not a separate GPU time for the panel; the window
+could not be presented in that session, so the caveat is written next to the number. Timestamp
+support on this adapter is recorded in [rendering](rendering.md#gpu-timing-on-macos).
 
 ## Hot reload
 

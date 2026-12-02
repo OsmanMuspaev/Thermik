@@ -12,7 +12,31 @@ commits since the previous tag, in terms of what a user can see — not in terms
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- `F3` opens a diagnostics panel in any example. It shows CPU time for the four frame stages and
+  the full frame interval, every render graph pass with its source (`gpu` or `cpu encode`), draw
+  calls, objects, triangles, point lights, resolution, the automation state and advice derived
+  from the measured numbers. No new public call was added, so `load_model` is still ten lines.
+- Per-pass timing. On an adapter that can write timestamps, a query pair surrounds each pass and
+  the panel prints `gpu`; this machine cannot write them, so it prints CPU encode time labelled
+  `cpu encode` instead of presenting a wait as GPU work.
+- A second graph form for the panel: the final pass writes linear colour into `COMPOSED`, and an
+  overlay pass reads it and writes the sRGB surface. With the panel closed the M4 graph is
+  unchanged. Both forms pass the input and output check, and the text uses a small built-in ASCII
+  atlas with no new dependency.
+- An error catalogue with a test for every case. A missing external image now names the image and
+  the model; a shader compile failure names its line and returns an error instead of aborting; an
+  oversized texture is rejected against the device limit before upload.
+
+### Changed
+
+- Advice is generated from the frame's own numbers: repeated models and many draw calls, a slow
+  median at full scale, a real point-light counter, a large object count. Without supporting data
+  the panel prints no advice. Automation itself is still absent; the panel says so.
+- The overlay's overhead is recorded in [metrics](docs/en/metrics.md): median difference 0.01 ms
+  of full frame time, under the 1 ms limit. The window could not be presented during the run, so
+  the caveat is written next to the number.
 
 ## [0.4.0] - 2026-12-02
 

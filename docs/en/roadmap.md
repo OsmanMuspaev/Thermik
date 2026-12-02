@@ -163,14 +163,15 @@ every pass added in between.
 
 **Goal:** when something is slow or broken, the engine says why, in words a beginner understands.
 
-- [ ] CPU timing per frame stage
-- [ ] GPU timing per pass, using timestamp queries where available, with a documented fallback
-- [ ] Overlay on one key: pass timings, draw calls, objects, triangles, current automation state
-- [ ] Error catalogue from [features](features.md#clear-errors-and-hints), each entry with a test
-- [ ] Advice strings generated from the actual frame data
+- [x] CPU timing per frame stage
+- [x] GPU timing per pass, using timestamp queries where available, with a documented fallback
+- [x] Overlay on one key: pass timings, draw calls, objects, triangles, current automation state
+- [x] Error catalogue from [features](features.md#clear-errors-and-hints), each entry with a test
+- [x] Advice strings generated from the actual frame data
 
 **Exit criteria:** every error in the catalogue is covered by a test; the overlay shows per-pass
-time; the overlay's own overhead is measured and under 1 ms.
+time; the overlay's own overhead is measured and under 1 ms. The overhead was measured at 0.01 ms
+median difference; the vsync caveat is recorded in [metrics](metrics.md#recorded-measurements).
 
 ## M6 — Automatic tuning
 

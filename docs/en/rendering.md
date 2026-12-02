@@ -117,6 +117,20 @@ The insertion point for the upscaler is between the scene and the tone map. The 
 writes the surface. Replacing the placeholder with MetalFX or FSR in M7 changes the upscale pass,
 not the scene pass.
 
+Since M5 the graph has a second form. With the diagnostics panel open, the final pass writes
+linear colour into `COMPOSED` instead of the surface, and an `overlay` pass reads `COMPOSED` and
+writes the surface:
+
+```
+shadow → scene → motion → upscale → tonemap → COMPOSED → overlay → surface
+```
+
+With the panel closed the M4 form is unchanged: the final pass writes the surface directly, and
+neither `COMPOSED` nor the font atlas is allocated. Both forms go through the same input/output
+check, including the debug views that replace the final image. `COMPOSED` is `Rgba16Float` at
+output size, so the hardware still performs the only sRGB encode and the dither is applied once,
+before the overlay samples it.
+
 ## HDR and the final pass (M4)
 
 The scene shades into `RGBA16Float`, linear, with no tone mapping. Highlights above one survive
@@ -272,9 +286,21 @@ completion — measured 1.6 to 3.0 ms per iteration across six runs of the same 
 is the wait, not the work: the number moves by almost a factor of two between runs of the same
 command, so it cannot stand in for a per-pass measurement.
 
+**State in v0.5.0:** `Renderer::new` asks the adapter for `TIMESTAMP_QUERY` together with
+`TIMESTAMP_QUERY_INSIDE_ENCODERS`, and requests those features only when both are present. On this
+Apple M5 they are not, so the device is created without timestamp features and no write is ever
+attempted. Each pass is timed with a CPU `Instant` around its `encode_*` call, and the panel prints
+the source as `cpu encode`. That number is encode time, not GPU time, and it is never added to a
+GPU column. On an adapter that does advertise both features, a query pair is written around each
+pass, resolved after submit and read back asynchronously; the panel then prints `gpu`.
+
+The fallback was chosen over a submit-and-wait measurement because that measurement moved by a
+factor of two on identical work: it measured waiting, not the pass. Nothing here touches
+`wgpu-hal` and no `unsafe` was added.
+
 **Verify:** whether a `wgpu-hal` level implementation can sample Metal counters at stage
-boundaries and expose them per pass. That is the route left on Apple silicon, and it crosses the
-same `unsafe` boundary as the MetalFX work.
+boundaries and expose them per pass. That remains the route left on Apple silicon, and it crosses
+the same `unsafe` boundary as the MetalFX work. It is still a separate task, not part of v0.5.0.
 
 ## Why not ray tracing in v1
 
