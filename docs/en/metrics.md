@@ -47,6 +47,8 @@ Where a number is stored, it goes next to the benchmark that produced it, so it 
 | Simplicity — lines to a window with a rotating model | 10 non-empty, non-comment lines | Not machine-dependent | commit `e4f0ca7`, any build | `awk 'NF && $1 !~ /^\/\// {n++} END {print n}' crates/thermik/examples/load_model.rs`; blank lines and lines starting with `//` are excluded, and the same file is what `cargo run --example load_model` runs |
 | Startup — time to the first frame | 269 ms, median of 7 runs (252 to 692 ms) | Apple M5, integrated GPU, 24 GB, macOS 27.2.1 | `--release`, commit `8f9e183`, no feature flags | `THERMIK_FRAMES=1`; wall clock from process start to exit after the first presented frame; window 1280×720, focused |
 | Frame time — `many_lights` | Median 16.67 ms (60.0 fps) across two complete runs, average 58.8–60.0 fps; 49.3–49.7% of intervals over 16.67 ms and 0.00–0.09% over 25 ms | Apple M5, integrated GPU, 24 GB, macOS 27.2.1 | `--release`, commit `5607294`, no feature flags | `THERMIK_FRAMES=1200 THERMIK_BENCH=1 cargo run --release --example many_lights`; window 1280×720, focused, display awake; first second discarded; two complete runs, the third blocked by a locked display |
+| Frame time — `many_lights` at `THERMIK_SCALE=1.0` | Median 16.65 ms (60.0 fps) across three complete runs, average 60.0 fps; 48.68–49.91% of intervals over 16.67 ms and 0.00% over 25 ms | Apple M5, integrated GPU, 24 GB, macOS 27.2.1 | `--release`, commit `3f44f3b`, no feature flags | `THERMIK_FRAMES=1200 THERMIK_BENCH=1 cargo run --release --example many_lights`; window 1280×720, kept above other applications, display awake; first second discarded; three runs, each waited for the display |
+| Frame time — `many_lights` at `THERMIK_SCALE=0.67` | Median 16.65 ms (60.0 fps) across three complete runs, average 60.0 fps; 47.76–49.96% of intervals over 16.67 ms and 0.00% over 25 ms | Apple M5, integrated GPU, 24 GB, macOS 27.2.1 | `--release`, commit `3f44f3b`, no feature flags | the same command with `THERMIK_SCALE=0.67`; six attempts, three waited for the display, two measured the loop because the window stopped waiting for vertical sync, and one ended inside the warmup |
 
 The startup spread is the cold start: the first run of a session takes about 700 ms, every later
 one about 260 ms. The median is reported, as the protocol asks.
@@ -62,6 +64,19 @@ display locks, the window stops waiting for the vertical blank, the loop runs as
 the whole run falls inside the discarded first second. The benchmark now says that out loud instead
 of printing nothing. The row is therefore a median of two, and a third run with the screen awake
 would settle it; the command above is the whole recipe.
+
+The two upscaler rows are a pair, and they say something the milestone did not promise: both
+scales sit on the 60 Hz refresh. At 1280×720 this machine is not limited by the engine, so rendering
+at 0.67 removes work that was not on the critical path and the frame time does not move. The rows
+show that the reduced-resolution path, the motion pass and the extra post passes cost less than one
+refresh interval; they do not show a speed-up, because there is nothing to speed up yet. A scene
+that misses the refresh, or a target above 60 Hz, is where the difference will appear.
+
+Three of the six runs at 0.67 did not wait for the display: two measured 68.1 and 217.9 fps on
+average, and one ended inside the warmup. A window that is not presented stops waiting for vertical
+sync, and the loop then times the CPU. The benchmark now raises its window above other
+applications, which fixed most of it, but a display that goes to sleep still produces such a run.
+Those runs are excluded because they answer a different question.
 
 The size row waits for the empty application that M10 defines; measuring an example binary would
 answer a different question.
