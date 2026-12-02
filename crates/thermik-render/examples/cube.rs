@@ -168,7 +168,7 @@ fn handle(app: &mut App, event: Event) -> Control {
                     points: &[],
                 },
             };
-            if let Err(error) = app.renderer.render(&frame, &mut app.stats) {
+            if let Err(error) = app.renderer.render(&frame, &mut app.stats, None) {
                 eprintln!("{error}");
                 return Control::Exit;
             }

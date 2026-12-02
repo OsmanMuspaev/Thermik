@@ -20,6 +20,7 @@ use crate::graph::{
     GraphError, PassDesc, PassKind, RenderGraph, ResourceId, TextureDesc, TransientPool,
 };
 use crate::jitter::{self, JITTER_SAMPLES};
+use crate::overlay::OverlayResources;
 use crate::texture;
 use crate::timing::PassTimer;
 
@@ -28,6 +29,9 @@ const SCENE_SHADER: &str = include_str!("scene.wgsl");
 
 /// The shader for the fullscreen passes: upscale and tone mapping.
 const POST_SHADER: &str = include_str!("post.wgsl");
+
+/// The shader that draws the diagnostics text over the tone-mapped image.
+const OVERLAY_SHADER: &str = include_str!("overlay.wgsl");
 
 /// The shader that writes motion vectors, drawn over the scene's depth buffer.
 const MOTION_SHADER: &str = include_str!("motion.wgsl");
@@ -125,6 +129,12 @@ const MOTION: ResourceId = ResourceId("motion");
 
 /// The upscaled linear colour that the tone map reads.
 const UPSCALED: ResourceId = ResourceId("upscaled");
+
+/// Linear colour after tone mapping, before the optional diagnostics overlay.
+///
+/// The final pass writes here when the panel is shown, so the overlay samples linear colour and
+/// the sRGB surface still receives exactly one hardware encode and one dither.
+const COMPOSED: ResourceId = ResourceId("composed");
 
 /// One thing to draw this frame, extracted from the scene.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -317,10 +327,12 @@ pub struct Renderer {
     motion_pipeline: wgpu::RenderPipeline,
     motion_debug_pipeline: wgpu::RenderPipeline,
     depth_debug_pipeline: wgpu::RenderPipeline,
+    overlay_pipeline: wgpu::RenderPipeline,
     object_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
     post_layout: wgpu::BindGroupLayout,
     depth_layout: wgpu::BindGroupLayout,
+    overlay_layout: wgpu::BindGroupLayout,
     shadow_bind_group: wgpu::BindGroup,
     frame_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
@@ -346,6 +358,8 @@ pub struct Renderer {
     debug: DebugView,
     /// Per-pass durations, from GPU timestamps or from CPU encode time.
     timer: PassTimer,
+    /// Font and quads, created only when the panel is actually shown.
+    overlay_resources: Option<OverlayResources>,
 }
 
 impl Renderer {
@@ -441,6 +455,7 @@ impl Renderer {
         let shadow_layout = shadow_layout(&device);
         let post_layout = post_layout(&device);
         let depth_layout = depth_layout(&device);
+        let overlay_layout = overlay_layout(&device);
 
         let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("thermik scene shader"),
@@ -599,6 +614,53 @@ impl Renderer {
             &depth_pipeline_layout,
         );
 
+        let overlay_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("thermik overlay"),
+                bind_group_layouts: &[Some(&overlay_layout)],
+                immediate_size: 0,
+            });
+        let overlay_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("thermik overlay shader"),
+            source: wgpu::ShaderSource::Wgsl(OVERLAY_SHADER.into()),
+        });
+        let overlay_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("thermik overlay"),
+            layout: Some(&overlay_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &overlay_shader,
+                entry_point: Some("vs_quad"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(crate::overlay::VERTEX_LAYOUT)],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &overlay_shader,
+                entry_point: Some("fs_quad"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::SrcAlpha,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         // The motion pass redraws the geometry with its own vertex stage and tests against the
         // depth the scene pass wrote. It does not write depth: the scene's depth is the truth.
         let motion_pipeline_layout =
@@ -709,10 +771,12 @@ impl Renderer {
             motion_pipeline,
             motion_debug_pipeline,
             depth_debug_pipeline,
+            overlay_pipeline,
             object_layout,
             texture_layout,
             post_layout,
             depth_layout,
+            overlay_layout,
             shadow_bind_group,
             frame_buffer,
             frame_bind_group,
@@ -731,6 +795,7 @@ impl Renderer {
             previous_view_projection: None,
             jitter_index: 0,
             timer,
+            overlay_resources: None,
         })
     }
 
@@ -855,11 +920,14 @@ impl Renderer {
         );
     }
 
-    /// Draws and presents one frame, recording its pass timings into `stats`.
+    /// Draws and presents one frame, recording pass timings into `stats`.
+    ///
+    /// `overlay` carries the panel text; `None` keeps the graph exactly as it was in M4.
     pub fn render(
         &mut self,
         frame: &FrameData<'_>,
         stats: &mut FrameStats,
+        overlay: Option<&[String]>,
     ) -> Result<(), RenderError> {
         if self.config.width == 0 || self.config.height == 0 {
             return Ok(());
@@ -942,72 +1010,12 @@ impl Renderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        let mut graph = RenderGraph::new();
-        if light_space.is_some() {
-            graph.add(PassDesc {
-                name: "shadow",
-                kind: PassKind::Shadow,
-                reads: &[],
-                writes: &[SHADOW_MAP],
-            });
-        }
-        graph.add(PassDesc {
-            name: "scene",
-            kind: PassKind::Scene,
-            reads: &[SHADOW_MAP],
-            writes: &[HDR, DEPTH],
-        });
-        match self.debug {
-            DebugView::Off => {
-                graph.add(PassDesc {
-                    name: "motion",
-                    kind: PassKind::Motion,
-                    reads: &[DEPTH],
-                    writes: &[MOTION],
-                });
-                // The upscale placeholder sits here, before tone mapping: this is the point
-                // where the real upscaler of M7 goes, and it does not need the scene pass to
-                // change.
-                graph.add(PassDesc {
-                    name: "upscale",
-                    kind: PassKind::Upscale,
-                    reads: &[HDR],
-                    writes: &[UPSCALED],
-                });
-                graph.add(PassDesc {
-                    name: "tonemap",
-                    kind: PassKind::Tonemap,
-                    reads: &[UPSCALED],
-                    writes: &[SURFACE],
-                });
-            }
-            // The debug views are passes of their own that replace the final image, not branches
-            // inside the scene shader. That is what proves the graph is real.
-            DebugView::Motion => {
-                graph.add(PassDesc {
-                    name: "motion",
-                    kind: PassKind::Motion,
-                    reads: &[DEPTH],
-                    writes: &[MOTION],
-                });
-                graph.add(PassDesc {
-                    name: "motion debug",
-                    kind: PassKind::DebugMotion,
-                    reads: &[MOTION],
-                    writes: &[SURFACE],
-                });
-            }
-            DebugView::Depth => {
-                graph.add(PassDesc {
-                    name: "depth debug",
-                    kind: PassKind::DebugDepth,
-                    reads: &[DEPTH],
-                    writes: &[SURFACE],
-                });
-            }
-        }
-
-        let descs = transient_descs(self.render_size, (self.config.width, self.config.height));
+        let graph = frame_graph(self.debug, overlay.is_some(), light_space.is_some());
+        let descs = transient_descs(
+            self.render_size,
+            (self.config.width, self.config.height),
+            overlay.is_some(),
+        );
         let ordered = graph
             .order(&[SURFACE, SHADOW_MAP], &descs)
             .map_err(RenderError::Graph)?;
@@ -1058,6 +1066,27 @@ impl Renderer {
             &self.post_buffer,
             &views[&DEPTH],
         );
+        let final_target = if overlay.is_some() { COMPOSED } else { SURFACE };
+        let overlay_bind = if overlay.is_some() {
+            if self.overlay_resources.is_none() {
+                self.overlay_resources = Some(OverlayResources::new(&self.device, &self.queue));
+            }
+            let atlas_view = self
+                .overlay_resources
+                .as_ref()
+                .expect("overlay resources were just created")
+                .atlas_view();
+            Some(overlay_bind_group(
+                &self.device,
+                &self.overlay_layout,
+                &self.post_buffer,
+                &views[&COMPOSED],
+                atlas_view,
+                &self.sampler,
+            ))
+        } else {
+            None
+        };
 
         let mut encoder = self
             .device
@@ -1097,7 +1126,7 @@ impl Renderer {
                         &mut encoder,
                         "thermik tonemap",
                         &self.tonemap_pipeline,
-                        &views[&SURFACE],
+                        &views[&final_target],
                         &tonemap_bind,
                     );
                     draw_call_count += 1;
@@ -1107,7 +1136,7 @@ impl Renderer {
                         &mut encoder,
                         "thermik motion debug",
                         &self.motion_debug_pipeline,
-                        &views[&SURFACE],
+                        &views[&final_target],
                         &motion_debug_bind,
                     );
                     draw_call_count += 1;
@@ -1117,8 +1146,27 @@ impl Renderer {
                         &mut encoder,
                         "thermik depth debug",
                         &self.depth_debug_pipeline,
-                        &views[&SURFACE],
+                        &views[&final_target],
                         &depth_debug_bind,
+                    );
+                    draw_call_count += 1;
+                }
+                PassKind::Overlay => {
+                    let lines = overlay.expect("the overlay pass only exists with text");
+                    let resources = self
+                        .overlay_resources
+                        .as_ref()
+                        .expect("overlay resources were created");
+                    resources.encode(
+                        &mut encoder,
+                        crate::overlay::OverlayDraw {
+                            pipeline: &self.overlay_pipeline,
+                            queue: &self.queue,
+                            target: &views[&SURFACE],
+                            lines,
+                            output_size: (self.config.width, self.config.height),
+                            bind_group: overlay_bind.as_ref().expect("overlay bind group exists"),
+                        },
                     );
                     draw_call_count += 1;
                 }
@@ -1326,10 +1374,91 @@ impl Renderer {
     }
 }
 
+/// The graph of one frame, in both its plain and its overlay form.
+///
+/// Building it in a pure function lets the input and output declarations be checked without a
+/// device: a pass that reads a target nobody writes fails the same way in a test as in a frame.
+fn frame_graph(debug: DebugView, overlay: bool, has_sun: bool) -> RenderGraph {
+    let mut graph = RenderGraph::new();
+    if has_sun {
+        graph.add(PassDesc {
+            name: "shadow",
+            kind: PassKind::Shadow,
+            reads: &[],
+            writes: &[SHADOW_MAP],
+        });
+    }
+    graph.add(PassDesc {
+        name: "scene",
+        kind: PassKind::Scene,
+        reads: &[SHADOW_MAP],
+        writes: &[HDR, DEPTH],
+    });
+    // The final pass writes COMPOSED when the panel is shown, so the overlay can sample linear
+    // colour and the surface still receives exactly one hardware encode and one dither.
+    let final_target: &'static [ResourceId] = if overlay { &[COMPOSED] } else { &[SURFACE] };
+    match debug {
+        DebugView::Off => {
+            graph.add(PassDesc {
+                name: "motion",
+                kind: PassKind::Motion,
+                reads: &[DEPTH],
+                writes: &[MOTION],
+            });
+            // The upscale placeholder sits here, before tone mapping: this is the point where
+            // the real upscaler of M7 goes, and it does not need the scene pass to change.
+            graph.add(PassDesc {
+                name: "upscale",
+                kind: PassKind::Upscale,
+                reads: &[HDR],
+                writes: &[UPSCALED],
+            });
+            graph.add(PassDesc {
+                name: "tonemap",
+                kind: PassKind::Tonemap,
+                reads: &[UPSCALED],
+                writes: final_target,
+            });
+        }
+        DebugView::Motion => {
+            graph.add(PassDesc {
+                name: "motion",
+                kind: PassKind::Motion,
+                reads: &[DEPTH],
+                writes: &[MOTION],
+            });
+            graph.add(PassDesc {
+                name: "motion debug",
+                kind: PassKind::DebugMotion,
+                reads: &[MOTION],
+                writes: final_target,
+            });
+        }
+        DebugView::Depth => {
+            graph.add(PassDesc {
+                name: "depth debug",
+                kind: PassKind::DebugDepth,
+                reads: &[DEPTH],
+                writes: final_target,
+            });
+        }
+    }
+    if overlay {
+        graph.add(PassDesc {
+            name: "overlay",
+            kind: PassKind::Overlay,
+            reads: &[COMPOSED],
+            writes: &[SURFACE],
+        });
+    }
+    graph
+}
+
 /// The transient targets of one frame: scene targets at render size, the upscale at output size.
 fn transient_descs(
     render_size: (u32, u32),
     output_size: (u32, u32),
+    overlay: bool,
 ) -> HashMap<ResourceId, TextureDesc> {
     let (render_width, render_height) = render_size;
     let scene_color = TextureDesc {
@@ -1367,6 +1496,18 @@ fn transient_descs(
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         },
     );
+    if overlay {
+        descs.insert(
+            COMPOSED,
+            TextureDesc {
+                width: output_size.0,
+                height: output_size.1,
+                format: HDR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+            },
+        );
+    }
     descs
 }
 
@@ -1549,6 +1690,42 @@ fn depth_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
+fn overlay_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let texture = |binding: u32| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("thermik overlay"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            texture(1),
+            texture(2),
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    })
+}
+
 fn post_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -1570,6 +1747,38 @@ fn post_bind_group(
             },
             wgpu::BindGroupEntry {
                 binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+fn overlay_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buffer: &wgpu::Buffer,
+    composed_view: &wgpu::TextureView,
+    atlas_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("thermik overlay"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(composed_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(atlas_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
                 resource: wgpu::BindingResource::Sampler(sampler),
             },
         ],
@@ -2217,5 +2426,52 @@ mod tests {
         .to_string();
         assert!(message.contains("tonemap"));
         assert!(message.contains("hdr"));
+    }
+
+    fn ordered_names(debug: DebugView, overlay: bool) -> Vec<&'static str> {
+        let graph = frame_graph(debug, overlay, true);
+        let descs = transient_descs((640, 360), (1280, 720), overlay);
+        let order = graph
+            .order(&[SURFACE, SHADOW_MAP], &descs)
+            .expect("both graph forms are valid");
+        order.iter().map(|&index| graph.pass(index).name).collect()
+    }
+
+    #[test]
+    fn the_plain_graph_writes_the_surface_directly() {
+        let names = ordered_names(DebugView::Off, false);
+        assert_eq!(
+            names,
+            vec!["shadow", "scene", "motion", "upscale", "tonemap"]
+        );
+        let descs = transient_descs((640, 360), (1280, 720), false);
+        assert!(!descs.contains_key(&COMPOSED));
+    }
+
+    #[test]
+    fn the_overlay_graph_composes_first_and_orders_the_overlay_last() {
+        let names = ordered_names(DebugView::Off, true);
+        assert_eq!(
+            names,
+            vec!["shadow", "scene", "motion", "upscale", "tonemap", "overlay"]
+        );
+        let descs = transient_descs((640, 360), (1280, 720), true);
+        let composed = descs
+            .get(&COMPOSED)
+            .expect("the panel has a composed target");
+        assert_eq!(composed.format, HDR_FORMAT);
+        assert_eq!((composed.width, composed.height), (1280, 720));
+    }
+
+    #[test]
+    fn both_debug_views_validate_with_the_overlay() {
+        assert_eq!(
+            ordered_names(DebugView::Motion, true).last(),
+            Some(&"overlay")
+        );
+        assert_eq!(
+            ordered_names(DebugView::Depth, true).last(),
+            Some(&"overlay")
+        );
     }
 }
