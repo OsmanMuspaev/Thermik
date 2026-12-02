@@ -139,13 +139,16 @@ shadows do not shimmer while the camera is still.
 **Goal:** the renderer produces everything an upscaler needs. **This milestone cannot be
 skipped**: retrofitting motion vectors and jitter means rewriting every pass that draws geometry.
 
-- [ ] Render graph: passes declare inputs and outputs, transient targets are reused
-- [ ] Extract step: the scene is read into renderer data without touching the ECS
-- [ ] Motion vector pass for dynamic and static geometry
-- [ ] Jittered projection matrix
-- [ ] Every pass renders correctly at any resolution, including non-integer scale
-- [ ] Debug view of motion vectors and depth
-- [ ] Tick off the checklist in [rendering](rendering.md#preparing-for-upscalers)
+- [x] Render graph: passes declare inputs and outputs, transient targets are reused
+- [x] Extract step: the scene is read into renderer data without touching the ECS
+- [x] Motion vector pass for dynamic and static geometry
+- [x] Jittered projection matrix
+- [x] Every pass renders correctly at any resolution, including non-integer scale
+- [x] Debug view of motion vectors and depth
+- [x] Tick off the checklist in [rendering](rendering.md#preparing-for-upscalers)
+
+The extract step was already true when M2 split the renderer from the scene: `FrameData` is the
+only thing the renderer sees. M4 confirms it rather than rebuilding it.
 
 **Exit criteria:** the debug view shows plausible motion vectors for a moving object; rendering
 at 0.67 scale and upscaling with a simple filter looks correct; the rendering checklist is fully

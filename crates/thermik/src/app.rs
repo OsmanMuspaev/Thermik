@@ -64,6 +64,7 @@ impl App {
             title: title.to_string(),
             width,
             height,
+            always_on_top: false,
         };
         self
     }
@@ -80,11 +81,14 @@ impl App {
     /// path that was searched, rather than as a black window.
     pub fn run(self) -> Result<()> {
         let Self {
-            options,
+            mut options,
             builder,
             frame_limit,
             benchmark,
         } = self;
+        // An occluded window is not presented at the display rate, so a benchmark would time a
+        // loop that never waits for vertical sync. Keeping it on top is only for measurement.
+        options.always_on_top = benchmark;
         let (scene, assets) = prepare(builder)?;
 
         let create = move |window: Arc<Window>| {
@@ -214,8 +218,13 @@ impl Running {
         self.scene.update(&self.time);
 
         let aspect = self.renderer.aspect();
-        let (view_projection, camera_position) = match self.scene.camera() {
-            Ok(camera) => (camera.view_projection(aspect), camera.eye()),
+        let (view_projection, camera_position, near, far) = match self.scene.camera() {
+            Ok(camera) => (
+                camera.view_projection(aspect),
+                camera.eye(),
+                camera.near(),
+                camera.far(),
+            ),
             Err(error) => {
                 eprintln!("{error}");
                 return Control::Exit;
@@ -227,6 +236,8 @@ impl Running {
         let frame = FrameData {
             view_projection,
             camera_position,
+            near,
+            far,
             items: &self.items,
             lights: Lights {
                 sun: self.sun,
@@ -270,6 +281,7 @@ fn extract_into(scene: &Scene, items: &mut Vec<DrawItem>) {
             .unwrap_or(DrawLayer::DEFAULT)
             .0;
         items.push(DrawItem {
+            id: entity.id(),
             mesh: instance.mesh,
             material: instance.material,
             transform: global.0,

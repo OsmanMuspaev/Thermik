@@ -9,6 +9,6 @@ members = ["crates/*"]
 unused_dependencies = "allow"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "PolyForm-Small-Business-1.0.0"

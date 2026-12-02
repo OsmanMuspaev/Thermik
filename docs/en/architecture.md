@@ -88,8 +88,9 @@ One frame, in order:
    physics stability).
 3. **Variable update** — game logic, animation, anything that may run once per frame.
 4. **Extract** — the scene is read into data the renderer can consume without touching the ECS.
-5. **Render graph** — passes execute in dependency order: shadows, main pass, post-processing,
-   upscale, UI.
+5. **Render graph** — passes execute in dependency order: shadow, scene into linear HDR, motion
+   vectors, upscale, tone map. A debug view replaces the final pass; UI arrives with a later
+   milestone.
 6. **Present** — the swapchain image is presented, timing samples are collected.
 
 Steps 2 and 3 are separate on purpose. Merging them is the usual cause of physics that behaves
@@ -107,6 +108,13 @@ This is needed from the start, not as a later optimisation, because:
 A pass declares its inputs and outputs; the graph resolves ordering and allocates transient
 targets. Passes must not allocate render targets themselves — otherwise the graph cannot reuse
 memory or reason about the frame.
+
+M4 implements this as a flat list, not a framework: the passes are shadow, scene, motion, upscale
+and tone map, plus one debug pass when `THERMIK_DEBUG` asks for it. Every input must have a writer,
+every transient target has one writer, and a violation stops the frame with an error naming the
+pass and the resource. Transient textures are pooled by size, format and usage and reused across
+frames; only the surface and the shadow map are imported from outside the graph. The upscaler
+goes between the scene and the tone map, so M7 changes one pass instead of the scene pass.
 
 ## Technology stack
 

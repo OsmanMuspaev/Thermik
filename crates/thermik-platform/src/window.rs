@@ -11,7 +11,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
 };
-use winit::window::{Window as WinitWindow, WindowAttributes};
+use winit::window::{Window as WinitWindow, WindowAttributes, WindowLevel};
 
 use crate::event::{Control, Event, MouseButton};
 
@@ -24,6 +24,11 @@ pub struct WindowOptions {
     pub width: u32,
     /// Height in logical pixels.
     pub height: u32,
+    /// Whether the window stays above other applications.
+    ///
+    /// A benchmark needs it: macOS stops presenting an occluded window at the display rate, so
+    /// the frame loop stops waiting for vertical sync and measures nothing useful.
+    pub always_on_top: bool,
 }
 
 impl Default for WindowOptions {
@@ -32,6 +37,7 @@ impl Default for WindowOptions {
             title: "Thermik".to_string(),
             width: 1280,
             height: 720,
+            always_on_top: false,
         }
     }
 }
@@ -154,9 +160,15 @@ where
             return;
         }
 
+        let level = if self.options.always_on_top {
+            WindowLevel::AlwaysOnTop
+        } else {
+            WindowLevel::Normal
+        };
         let attributes = WindowAttributes::default()
             .with_title(self.options.title.clone())
-            .with_inner_size(LogicalSize::new(self.options.width, self.options.height));
+            .with_inner_size(LogicalSize::new(self.options.width, self.options.height))
+            .with_window_level(level);
 
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(Window { inner: window }),

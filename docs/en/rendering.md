@@ -64,6 +64,9 @@ dither turns 8-bit banding in smooth gradients into grain that the eye does not 
 Exposure is one constant in the renderer; the public call for it arrives with the milestone that
 needs it.
 
+Since M4 the curve, the exposure and the dither live in the final pass, after the upscale; the
+scene writes linear HDR colour. The behaviour is unchanged, only the place in the frame moved.
+
 **Not in M3:** normal maps, occlusion, emissive, image-based lighting and transparency. Each is
 separate work, and adding them would make the milestone larger than its goal.
 
@@ -82,11 +85,104 @@ why stage 5 of the [roadmap](roadmap.md) cannot be postponed.
 
 Checklist for a pass that must be upscaler-ready:
 
-- [ ] writes motion vectors for dynamic geometry
-- [ ] writes correct depth
-- [ ] accepts a jittered projection matrix
-- [ ] works at any render resolution, including non-integer scale factors
-- [ ] declares its outputs to the render graph so the upscaler can be inserted between passes
+- [x] writes motion vectors for dynamic geometry
+- [x] writes correct depth
+- [x] accepts a jittered projection matrix
+- [x] works at any render resolution, including non-integer scale factors
+- [x] declares its outputs to the render graph so the upscaler can be inserted between passes
+
+All five are true since M4: the scene pass writes depth, the motion pass writes vectors, the
+projection is jittered, every target follows the render size, and each pass declares its outputs
+to the graph.
+
+## The frame graph (M4)
+
+The frame is a flat list of passes. Each pass declares the targets it reads and writes; the graph
+checks that every input has a writer and orders the passes so a producer runs before its readers.
+The list is small on purpose: shadow, scene, motion, upscale, tone map, plus one debug pass when
+asked. There is no automatic synchronisation beyond what `wgpu` requires, no async compute and no
+culling.
+
+Transient targets live in a pool keyed by their description: size, format and usage. A frame asks
+for a target by name, the pool returns a free texture with the same shape or creates one, and the
+texture survives into the next frame. Nothing in the frame loop creates a target per frame. The
+shadow map is not pooled: it is 2048 square regardless of the window.
+
+A pass that reads a target nobody writes fails with an error naming the pass and the target,
+instead of drawing a black frame. Two writers for one target and a dependency cycle are errors for
+the same reason: the graph cannot decide which write the later passes should see.
+
+The insertion point for the upscaler is between the scene and the tone map. The scene writes
+`hdr`, the placeholder upscale reads it and writes `upscaled`, and the tone map reads that and
+writes the surface. Replacing the placeholder with MetalFX or FSR in M7 changes the upscale pass,
+not the scene pass.
+
+## HDR and the final pass (M4)
+
+The scene shades into `RGBA16Float`, linear, with no tone mapping. Highlights above one survive
+until the final pass, which is where an upscaler has to see them; compressing them in the scene
+would lose information that no later pass can recover. The final pass applies exposure, the ACES
+curve and the dither, and writes linear colour to the sRGB surface; the hardware performs the only
+encode in the frame.
+
+The background is not tone mapped. The scene clears to transparent black and marks covered pixels
+with alpha one; the final pass adds the background where alpha is zero. That keeps the colour that
+used to be the surface clear exactly as it was, instead of running an unlit colour through the
+curve.
+
+## Motion vectors (M4)
+
+The buffer is `RG16Float` at render resolution. The value is `current NDC - previous NDC`, with Y
+pointing up, in the range [-1, 1]. NDC rather than pixels keeps the buffer independent of the
+render resolution; an upscaler converts it by multiplying with half the render size. A still
+object under a still camera produces exactly zero, and an object moving right produces a positive
+X.
+
+Static geometry reprojects with the previous view-projection. A moving object also uses its
+previous model matrix, which the renderer keeps per object id next to the extracted data and
+updates after the frame is submitted. An object seen for the first time, or one that skipped a
+frame, uses its current matrix, so its vector is zero rather than a stale value from the buffer.
+A resize clears the history, because the old matrices describe a different image.
+
+Neither matrix carries the jitter. The motion pass uses the unjittered projection; with the
+jittered one, the sub-pixel shift would read as motion and any temporal filter would smear the
+picture.
+
+The motion pass redraws the geometry over the scene's depth buffer, which costs a second geometry
+pass. A second colour target in the scene pass would avoid the redraw but would couple every
+geometry pipeline to the motion buffer. At this size the second pass measured below the refresh
+interval; M7 can fold it into the scene pass if the cost starts to matter.
+
+## Jitter (M4)
+
+The sequence is Halton in bases 2 and 3, eight samples. The offset is in pixels of the render
+resolution, in [-0.5, 0.5), and is applied in clip space: a shift of `2 * offset / size` on the `w`
+row of the projection. The sequence is symmetric, so the sign of the offset does not change the
+image; what matters is that the motion pass never sees it.
+
+Without temporal accumulation the jitter can move silhouette edges by a fraction of a pixel. The
+upscaler of M7 is what turns several samples into one sharper image; M4 ships the capability, not
+the stability.
+
+## Reduced resolution and the upscale placeholder (M4)
+
+`THERMIK_SCALE` sets the fraction; 1.0 is the default. The render target is
+`max(1, round(output * scale))`; depth and motion follow it, and the shadow map stays 2048. The
+projection keeps the output aspect, so changing the scale does not reframe the scene.
+
+The placeholder upscale is bilinear. It samples at `frag_coord / output_size`, which lands exactly
+on texel centres when the sizes match and on the correct continuous position otherwise; adding
+half a source texel is the usual cause of a picture that drifts at a non-integer scale. This is a
+placeholder, not an upscaler: at 0.67 the image is softer and slightly more stepped, and that is
+expected until M7 adds temporal accumulation.
+
+## Debug views (M4)
+
+`THERMIK_DEBUG=motion` shows the vectors as colour: X in red, Y in green, zero grey, with the
+length amplified so slow movement is visible. `THERMIK_DEBUG=depth` shows linearized depth in
+grey, near white and far black, normalized on a log scale so a scene that fills a few units of a
+hundred-unit range stays readable. Both are passes of the graph that replace the final image; the
+scene shader has no debug branch.
 
 ## Upscaling on macOS
 

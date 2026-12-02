@@ -2123,7 +2123,7 @@ dependencies = [
 
 [[package]]
 name = "thermik"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pollster",
  "thermik-assets",
@@ -2139,7 +2139,7 @@ dependencies = [
 
 [[package]]
 name = "thermik-assets"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glam 0.33.12",
  "gltf",
@@ -2148,15 +2148,15 @@ dependencies = [
 
 [[package]]
 name = "thermik-audio"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "thermik-auto"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "thermik-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "glam 0.33.12",
@@ -2164,25 +2164,25 @@ dependencies = [
 
 [[package]]
 name = "thermik-diag"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "thermik-physics"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rapier3d",
 ]
 
 [[package]]
 name = "thermik-platform"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "winit",
 ]
 
 [[package]]
 name = "thermik-render"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "glam 0.33.12",
@@ -2194,7 +2194,7 @@ dependencies = [
 
 [[package]]
 name = "thermik-script"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "thiserror"

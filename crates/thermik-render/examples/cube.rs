@@ -143,6 +143,7 @@ fn handle(app: &mut App, event: Event) -> Control {
 
             let elapsed = now.duration_since(app.started).as_secs_f32();
             let item = DrawItem {
+                id: 0,
                 mesh: app.mesh,
                 material: app.material,
                 transform: Mat4::from_rotation_y(elapsed * 0.7)
@@ -152,6 +153,8 @@ fn handle(app: &mut App, event: Event) -> Control {
             let frame = FrameData {
                 view_projection: app.camera.view_projection(app.renderer.aspect()),
                 camera_position: app.camera.eye(),
+                near: app.camera.near(),
+                far: app.camera.far(),
                 items: std::slice::from_ref(&item),
                 lights: Lights {
                     sun: Some(DirectionalLightItem {

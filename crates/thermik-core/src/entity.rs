@@ -20,7 +20,27 @@ impl Entity {
         self.index
     }
 
+    /// A number that stays the same while the entity lives and differs from any handle that
+    /// reused its slot. Renderers use it to carry per-object history between frames.
+    pub fn id(self) -> u64 {
+        (u64::from(self.generation) << 32) | u64::from(self.index)
+    }
+
     pub(crate) fn generation(self) -> u32 {
         self.generation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reused_slot_gets_a_different_id() {
+        let first = Entity::new(3, 1);
+        let second = Entity::new(3, 2);
+
+        assert_eq!(first.id(), first.id());
+        assert_ne!(first.id(), second.id());
     }
 }

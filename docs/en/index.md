@@ -7,10 +7,11 @@ point to the documentation.
 
 ## Status
 
-Pre-alpha. The engine has its first frame — a window with a rotating cube, an orbit camera and a
-depth buffer — and nothing else. The documents below describe the intended design and the
-conventions the code is written under. Anything marked **verify** is an assumption that must be
-confirmed by documentation or an experiment before code depends on it.
+Pre-alpha. The engine loads a glTF model through the public API, lights it with a sun and point
+lights, and the renderer is upscaler-ready: linear HDR, motion vectors, a jittered projection and a
+reduced-resolution path with a placeholder upscale. The documents below describe the intended
+design and the conventions the code is written under. Anything marked **verify** is an assumption
+that must be confirmed by documentation or an experiment before code depends on it.
 
 ## Reading order
 
