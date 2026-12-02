@@ -34,7 +34,9 @@ Numbers are only comparable when they are taken the same way. Every recorded mea
 2. **Build** — `--release` (debug builds are never reported), commit hash, feature flags.
 3. **Run** — scene, resolution, window mode, and whether the app had focus.
 4. **Method** — at least three runs; report the median, not the best. Discard the first second
-   after load, which includes shader compilation and asset upload.
+   after load, which includes shader compilation and asset upload. A run counts only if its frames
+   reached the display, and the `presented N/M` count that `THERMIK_BENCH` prints is part of the
+   result: a run that presented nothing timed the loop, not a frame.
 5. **Result** — average frame rate **and** the share of frames over the target time. An average
    alone hides stutter.
 
@@ -49,7 +51,7 @@ Where a number is stored, it goes next to the benchmark that produced it, so it 
 | Frame time — `many_lights` | Median 16.67 ms (60.0 fps) across two complete runs, average 58.8–60.0 fps; 49.3–49.7% of intervals over 16.67 ms and 0.00–0.09% over 25 ms | Apple M5, integrated GPU, 24 GB, macOS 27.2.1 | `--release`, commit `5607294`, no feature flags | `THERMIK_FRAMES=1200 THERMIK_BENCH=1 cargo run --release --example many_lights`; window 1280×720, focused, display awake; first second discarded; two complete runs, the third blocked by a locked display |
 | Frame time — `many_lights` at `THERMIK_SCALE=1.0` | Median 16.65 ms (60.0 fps) across three complete runs, average 60.0 fps; 48.68–49.91% of intervals over 16.67 ms and 0.00% over 25 ms | Apple M5, integrated GPU, 24 GB, macOS 27.2.1 | `--release`, commit `3f44f3b`, no feature flags | `THERMIK_FRAMES=1200 THERMIK_BENCH=1 cargo run --release --example many_lights`; window 1280×720, kept above other applications, display awake; first second discarded; three runs, each waited for the display |
 | Frame time — `many_lights` at `THERMIK_SCALE=0.67` | Median 16.65 ms (60.0 fps) across three complete runs, average 60.0 fps; 47.76–49.96% of intervals over 16.67 ms and 0.00% over 25 ms | Apple M5, integrated GPU, 24 GB, macOS 27.2.1 | `--release`, commit `3f44f3b`, no feature flags | the same command with `THERMIK_SCALE=0.67`; six attempts, three waited for the display, two measured the loop because the window stopped waiting for vertical sync, and one ended inside the warmup |
-| Overlay overhead — `many_lights` | Median difference 0.01 ms (off 0.07 ms, on 0.08 ms), under the 1 ms limit | Apple M5, integrated GPU, 24 GB, macOS 27.2.1 | `--release`, commit `30fbd48`, no feature flags | `THERMIK_BENCH=1 THERMIK_FRAMES=100000 ./target/release/examples/many_lights`, with and without `THERMIK_OVERLAY=1`; three runs each, first second discarded. This is the difference of the whole frame time, not a separate GPU time for the panel |
+| Overlay overhead — `many_lights` | Median difference 0.01 ms (off 16.66 ms, on 16.67 ms) across three runs per state; every run presented 1199 of 1200 frames. Both states sit on the 60 Hz refresh, so the difference is the rounding of that interval and does not measure the panel | Apple M5, integrated GPU, 24 GB, macOS 27.2.1 | `--release`, commit `c6eafc8`, no feature flags | `THERMIK_FRAMES=1200 THERMIK_BENCH=1 ./target/release/examples/many_lights`, with and without `THERMIK_OVERLAY=1`; three runs each, window 1280×720 kept above other applications, display awake, first second discarded; 0.00% of frames over 25 ms in all six runs |
 
 The startup spread is the cold start: the first run of a session takes about 700 ms, every later
 one about 260 ms. The median is reported, as the protocol asks.
@@ -79,13 +81,21 @@ sync, and the loop then times the CPU. The benchmark now raises its window above
 applications, which fixed most of it, but a display that goes to sleep still produces such a run.
 Those runs are excluded because they answer a different question.
 
-The overlay row is a difference of the full frame time as `THERMIK_BENCH` times it: 0.07 ms
-without the panel and 0.08 ms with it, median difference 0.01 ms across three runs per state.
-It is not a separate GPU time for the panel and it does not claim one. The window could not be
-presented in this session, so the measured loop ran without vertical sync; three further attempts
-with a presented window all ended inside the discarded first second after the display locked, and
-they are excluded rather than reported as a third number. The 1 ms limit is met by the measurement
-that could be taken; a run with a presented window is still needed to confirm it under vsync.
+The overlay row replaces an earlier one that recorded 0.01 ms as the difference between 0.07 and
+0.08 ms. That row is withdrawn: the window never presented during those runs, so the loop timed
+the CPU between frames the surface refused, and the numbers were never frame times at all. The
+replacement takes the same difference with the panel actually drawn and presented — 1199 of 1200
+frames in each of the six runs — and it lands on the same 0.01 ms for a different reason.
+
+That reason is the refresh interval. At 60 Hz with a presented window both states deliver a frame
+every 16.66 or 16.67 ms, which is the same 16.667 ms period rounded to a hundredth of a
+millisecond in each run's median. The difference between the two medians is therefore rounding,
+not work, and this method cannot resolve the panel's cost: any cost smaller than the frame's slack
+disappears behind the refresh. What the six runs do show is that the panel does not push a frame
+past its slot — no frame in any run took longer than 25 ms — so its cost is below one refresh
+interval, not below 1 ms. The 1 ms limit in [roadmap](roadmap.md) is not demonstrated by this
+measurement and is not claimed here; a method that resolves it needs a frame that is not waiting
+for vertical sync, which the engine has no switch for yet.
 
 The size row waits for the empty application that M10 defines; measuring an example binary would
 answer a different question.
