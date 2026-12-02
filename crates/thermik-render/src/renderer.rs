@@ -288,6 +288,10 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
+    /// Fraction of the output resolution the scene renders at; 1.0 means no reduction.
+    scale: f32,
+    /// Size of the scene targets, after `scale` and rounding.
+    render_size: (u32, u32),
     scene_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     upscale_pipeline: wgpu::RenderPipeline,
@@ -360,6 +364,8 @@ impl Renderer {
             .map_err(RendererError::Device)?;
 
         let (width, height) = (width.max(1), height.max(1));
+        let scale = configured_scale();
+        let render_size = scaled_size(width, height, scale);
         let capabilities = surface.get_capabilities(&adapter);
 
         // Chosen: an sRGB surface, with the shader writing linear colour. The hardware then
@@ -625,6 +631,8 @@ impl Renderer {
             device,
             queue,
             config,
+            scale,
+            render_size,
             scene_pipeline,
             shadow_pipeline,
             upscale_pipeline,
@@ -673,6 +681,7 @@ impl Renderer {
         }
         self.config.width = width;
         self.config.height = height;
+        self.render_size = scaled_size(width, height, self.scale);
         self.surface.configure(&self.device, &self.config);
         // The old history belongs to a different frame size: reprojecting into it would produce
         // vectors with no relation to the pixels they land on.
@@ -791,7 +800,7 @@ impl Renderer {
 
         // The scene draws through the jittered matrix; motion reprojects through the plain one,
         // so the sub-pixel shift can never be mistaken for movement.
-        let size = Vec2::new(self.config.width as f32, self.config.height as f32);
+        let size = Vec2::new(self.render_size.0 as f32, self.render_size.1 as f32);
         let projection = jitter::projection(frame.view_projection, self.jitter_index, size);
         // An object seen for the first time, or one that skipped a frame, has no usable previous
         // transform: its previous state is its current one, which yields a zero vector.
@@ -891,7 +900,7 @@ impl Renderer {
             writes: &[SURFACE],
         });
 
-        let descs = transient_descs(self.config.width, self.config.height);
+        let descs = transient_descs(self.render_size, (self.config.width, self.config.height));
         let ordered = graph
             .order(&[SURFACE, SHADOW_MAP], &descs)
             .map_err(RenderError::Graph)?;
@@ -1140,22 +1149,25 @@ impl Renderer {
     }
 }
 
-/// The transient targets of one frame, at the given size.
-fn transient_descs(width: u32, height: u32) -> HashMap<ResourceId, TextureDesc> {
-    let color = TextureDesc {
-        width,
-        height,
+/// The transient targets of one frame: scene targets at render size, the upscale at output size.
+fn transient_descs(
+    render_size: (u32, u32),
+    output_size: (u32, u32),
+) -> HashMap<ResourceId, TextureDesc> {
+    let (render_width, render_height) = render_size;
+    let scene_color = TextureDesc {
+        width: render_width,
+        height: render_height,
         format: HDR_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
     };
     let mut descs = HashMap::new();
-    descs.insert(HDR, color);
-    descs.insert(UPSCALED, color);
+    descs.insert(HDR, scene_color);
     descs.insert(
         MOTION,
         TextureDesc {
-            width,
-            height,
+            width: render_width,
+            height: render_height,
             format: MOTION_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         },
@@ -1163,13 +1175,38 @@ fn transient_descs(width: u32, height: u32) -> HashMap<ResourceId, TextureDesc> 
     descs.insert(
         DEPTH,
         TextureDesc {
-            width,
-            height,
+            width: render_width,
+            height: render_height,
             format: DEPTH_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         },
     );
+    descs.insert(
+        UPSCALED,
+        TextureDesc {
+            width: output_size.0,
+            height: output_size.1,
+            format: HDR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        },
+    );
     descs
+}
+
+/// The render scale from `THERMIK_SCALE`, clamped to a range where the frame still makes sense.
+fn configured_scale() -> f32 {
+    std::env::var("THERMIK_SCALE")
+        .ok()
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .map(|value| value.clamp(0.1, 2.0))
+        .unwrap_or(1.0)
+}
+
+/// The scene target size for an output size and a scale, rounded and never zero.
+fn scaled_size(width: u32, height: u32, scale: f32) -> (u32, u32) {
+    let scaled = |value: u32| ((value as f32 * scale).round() as u32).max(1);
+    (scaled(width), scaled(height))
 }
 
 /// Sorts draw items by layer, keeping the extraction order within a layer.
@@ -1897,6 +1934,29 @@ mod tests {
         let vector = motion_vector(view_projection, view_projection, model, model, Vec3::ZERO);
 
         assert_eq!(vector, glam::Vec2::ZERO);
+    }
+
+    #[test]
+    fn a_two_thirds_scale_rounds_to_whole_pixels() {
+        assert_eq!(scaled_size(1280, 720, 0.67), (858, 482));
+    }
+
+    #[test]
+    fn recalculating_the_target_size_does_not_drift() {
+        let first = scaled_size(1280, 720, 0.67);
+        for _ in 0..16 {
+            assert_eq!(scaled_size(1280, 720, 0.67), first);
+        }
+    }
+
+    #[test]
+    fn a_scale_of_one_keeps_the_output_size() {
+        assert_eq!(scaled_size(1280, 720, 1.0), (1280, 720));
+    }
+
+    #[test]
+    fn a_tiny_target_never_rounds_to_zero() {
+        assert_eq!(scaled_size(1, 1, 0.1), (1, 1));
     }
 
     #[test]
