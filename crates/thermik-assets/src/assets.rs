@@ -151,6 +151,40 @@ mod tests {
 
         assert!(message.contains("missing.glb"));
         assert!(message.contains("/games/assets/missing.glb"));
+        assert!(message.contains("no file at"));
+        assert!(message.contains("What to do"));
+    }
+
+    #[test]
+    fn a_missing_external_texture_names_the_image_and_the_model() {
+        let path = std::env::temp_dir().join(format!(
+            "thermik-missing-texture-{}.gltf",
+            std::process::id()
+        ));
+        let document = r#"{
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+            "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+            "textures": [{"source": 0}],
+            "images": [{"uri": "missing-texture.png"}],
+            "buffers": [{"uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "byteLength": 36}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,1]}]
+        }"#;
+        std::fs::write(&path, document).expect("the fixture is written");
+        let mut assets = Assets::new("/unused");
+        let error = assets
+            .load_model(path.to_str().expect("a utf-8 path"))
+            .expect_err("the image does not exist");
+        let message = error.to_string();
+
+        assert!(message.contains("texture"));
+        assert!(message.contains("missing-texture.png"));
+        assert!(message.contains(path.to_str().expect("a utf-8 path")));
+        assert!(message.contains("What to do"));
     }
 
     #[test]

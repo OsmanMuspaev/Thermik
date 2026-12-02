@@ -1,1 +1,12 @@
-//! Diagnostics, the why-is-it-slow overlay and clear errors.
+//! Diagnostics data and formatting, with no window, GPU or scene dependency.
+
+mod advice;
+mod overlay;
+mod stats;
+
+pub use advice::advice;
+pub use overlay::lines;
+pub use stats::{
+    FrameCounts, FrameStage, FrameStats, PassTiming, SampleWindow, TimingSource, WARMUP,
+    WINDOW_CAPACITY,
+};

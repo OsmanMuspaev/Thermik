@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use glam::Vec3;
+use gltf::Error as GltfError;
 use thermik_core::{
     MaterialData, MaterialId, MeshData, MeshId, TextureColorSpace, TextureData, TextureId,
     Transform, Vertex,
@@ -26,9 +27,22 @@ pub(crate) fn import_model(
     materials: &mut Vec<MaterialData>,
     textures: &mut Vec<TextureData>,
 ) -> Result<Model, AssetError> {
-    let (document, buffers, images) = gltf::import(path).map_err(|source| AssetError::Invalid {
-        path: path.to_path_buf(),
-        source,
+    let (document, buffers, images) = gltf::import(path).map_err(|source| {
+        // The parser reports a missing image as a plain I/O error. Recognise the image URI from
+        // the file so the caller gets a message about a texture, not about an unnamed file.
+        if matches!(source, GltfError::Io(_)) {
+            if let Some(image) = missing_external_image(path) {
+                return AssetError::Texture {
+                    model: path.to_path_buf(),
+                    image,
+                    source,
+                };
+            }
+        }
+        AssetError::Invalid {
+            path: path.to_path_buf(),
+            source,
+        }
     })?;
 
     let image_ids = import_textures(&document, &images, textures);
@@ -89,6 +103,27 @@ pub(crate) fn import_model(
     };
 
     Ok(Model { nodes, roots })
+}
+
+/// Finds an external image URI in a `.gltf` file whose file is not next to the model.
+///
+/// The glTF parser flattens image I/O into `Error::Io`; this narrow scan is only used to name the
+/// offending image in the message, never to accept a file the parser would reject.
+fn missing_external_image(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    for field in text.split("\"uri\"").skip(1) {
+        let field = field.trim_start();
+        let value = field.strip_prefix(':')?.trim_start().strip_prefix('"')?;
+        let uri = value.split('"').next()?;
+        let is_image = [".png", ".jpg", ".jpeg", ".webp", ".ktx2", ".tga"]
+            .iter()
+            .any(|extension| uri.to_ascii_lowercase().ends_with(extension));
+        if is_image && !parent.join(uri).exists() {
+            return Some(uri.to_string());
+        }
+    }
+    None
 }
 
 fn import_textures(

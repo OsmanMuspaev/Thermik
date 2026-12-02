@@ -6,6 +6,10 @@ use glam::{Mat4, Quat};
 
 use crate::{Camera, Entity, Time, Transform, World};
 
+/// The model file a drawable came from, used by diagnostics to name repeated geometry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelName(pub String);
+
 /// The entity's parent in the hierarchy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Parent(pub Entity);
@@ -345,7 +349,8 @@ mod tests {
         let scene = Scene::new();
         let message = scene.camera().expect_err("no camera").to_string();
         assert!(message.contains("no camera"));
-        assert!(message.contains("scene.add(camera())"));
+        assert!(message.contains("so there is nothing to show"));
+        assert!(message.contains("What to do: add scene.add(camera())"));
     }
 
     #[test]

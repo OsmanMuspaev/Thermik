@@ -37,6 +37,7 @@ pub(crate) enum PassKind {
     Tonemap,
     DebugMotion,
     DebugDepth,
+    Overlay,
 }
 
 /// One pass and the resources it touches.

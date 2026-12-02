@@ -15,6 +15,7 @@ use std::time::Instant;
 
 use glam::{Mat4, Vec3};
 use thermik_core::{Camera, MaterialData, MaterialId, MeshData, MeshId, Vertex};
+use thermik_diag::FrameStats;
 use thermik_platform::{Control, Event, KeyCode, MouseButton, Window, WindowOptions};
 use thermik_render::{DirectionalLightItem, DrawItem, FrameData, Lights, Renderer};
 
@@ -39,6 +40,7 @@ struct App {
     keys: Keys,
     frames: u64,
     frame_limit: Option<u64>,
+    stats: FrameStats,
 }
 
 /// Which arrow keys are down.
@@ -90,15 +92,17 @@ fn main() -> ExitCode {
         let mesh = MeshId(0);
         renderer.upload_mesh(mesh, &cube());
         let material = MaterialId(0);
-        renderer.upload_material(
-            material,
-            &MaterialData {
-                base_color: [0.82, 0.52, 0.28, 1.0],
-                ..MaterialData::default()
-            },
-            None,
-            None,
-        );
+        renderer
+            .upload_material(
+                material,
+                &MaterialData {
+                    base_color: [0.82, 0.52, 0.28, 1.0],
+                    ..MaterialData::default()
+                },
+                None,
+                None,
+            )
+            .expect("a one-pixel material fits every device");
 
         Ok::<_, thermik_render::RendererError>(App {
             renderer,
@@ -112,6 +116,7 @@ fn main() -> ExitCode {
             keys: Keys::default(),
             frames: 0,
             frame_limit,
+            stats: FrameStats::new(),
         })
     };
 
@@ -165,7 +170,7 @@ fn handle(app: &mut App, event: Event) -> Control {
                     points: &[],
                 },
             };
-            if let Err(error) = app.renderer.render(&frame) {
+            if let Err(error) = app.renderer.render(&frame, &mut app.stats, None) {
                 eprintln!("{error}");
                 return Control::Exit;
             }

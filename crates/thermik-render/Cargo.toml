@@ -12,6 +12,7 @@ wgpu = "30.0.2"
 glam = "0.33.12"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 thermik-core = { path = "../thermik-core" }
+thermik-diag = { path = "../thermik-diag" }
 
 [dev-dependencies]
 pollster = "1.0.3"

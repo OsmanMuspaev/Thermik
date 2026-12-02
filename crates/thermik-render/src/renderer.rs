@@ -11,6 +11,8 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec2, Vec3};
 use thermik_core::{MaterialData, MaterialId, MeshData, MeshId, TextureData, Vertex};
+use thermik_diag::FrameCounts;
+use thermik_diag::FrameStats;
 use wgpu::rwh::{HasDisplayHandle, HasWindowHandle};
 use wgpu::util::DeviceExt;
 
@@ -18,13 +20,18 @@ use crate::graph::{
     GraphError, PassDesc, PassKind, RenderGraph, ResourceId, TextureDesc, TransientPool,
 };
 use crate::jitter::{self, JITTER_SAMPLES};
+use crate::overlay::OverlayResources;
 use crate::texture;
+use crate::timing::PassTimer;
 
 /// The shader that shades geometry and fills the shadow map.
 const SCENE_SHADER: &str = include_str!("scene.wgsl");
 
 /// The shader for the fullscreen passes: upscale and tone mapping.
 const POST_SHADER: &str = include_str!("post.wgsl");
+
+/// The shader that draws the diagnostics text over the tone-mapped image.
+const OVERLAY_SHADER: &str = include_str!("overlay.wgsl");
 
 /// The shader that writes motion vectors, drawn over the scene's depth buffer.
 const MOTION_SHADER: &str = include_str!("motion.wgsl");
@@ -123,6 +130,12 @@ const MOTION: ResourceId = ResourceId("motion");
 /// The upscaled linear colour that the tone map reads.
 const UPSCALED: ResourceId = ResourceId("upscaled");
 
+/// Linear colour after tone mapping, before the optional diagnostics overlay.
+///
+/// The final pass writes here when the panel is shown, so the overlay samples linear colour and
+/// the sRGB surface still receives exactly one hardware encode and one dither.
+const COMPOSED: ResourceId = ResourceId("composed");
+
 /// One thing to draw this frame, extracted from the scene.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawItem {
@@ -200,6 +213,13 @@ pub enum RendererError {
     NoFormat,
     /// The surface offers no sRGB format, so the frame cannot be encoded exactly once.
     NoSrgbFormat,
+    /// A shader module failed to compile instead of reaching a frame.
+    Shader {
+        /// Which built-in shader failed.
+        label: &'static str,
+        /// The compiler output to quote.
+        detail: String,
+    },
 }
 
 impl fmt::Display for RendererError {
@@ -235,6 +255,9 @@ impl fmt::Display for RendererError {
                  drawing into a linear format would either wash the picture out or need a second \
                  encoding step, and both are worse than stopping here."
             ),
+            Self::Shader { label, detail } => {
+                formatter.write_str(&format_shader_error(label, detail))
+            }
         }
     }
 }
@@ -254,6 +277,17 @@ pub enum RenderError {
     MissingMaterial(MaterialId),
     /// The render graph could not be ordered.
     Graph(GraphError),
+    /// A texture is larger than the device can allocate.
+    TextureTooLarge {
+        /// Which material slot carried it.
+        label: &'static str,
+        /// Requested width in pixels.
+        width: u32,
+        /// Requested height in pixels.
+        height: u32,
+        /// The device's limit on either dimension.
+        limit: u32,
+    },
 }
 
 impl fmt::Display for RenderError {
@@ -285,6 +319,19 @@ impl fmt::Display for RenderError {
                 material.0
             ),
             Self::Graph(error) => write!(formatter, "{error}"),
+            Self::TextureTooLarge {
+                label,
+                width,
+                height,
+                limit,
+            } => write!(
+                formatter,
+                "the {label} texture is {width} by {height} pixels, but this device allows at \
+                 most {limit} in either dimension.\n\
+                 The GPU cannot allocate a texture that large, so the upload was stopped before \
+                 a validation error could abort the process.\n\
+                 What to do: downscale the image in the model and load it again."
+            ),
         }
     }
 }
@@ -314,10 +361,12 @@ pub struct Renderer {
     motion_pipeline: wgpu::RenderPipeline,
     motion_debug_pipeline: wgpu::RenderPipeline,
     depth_debug_pipeline: wgpu::RenderPipeline,
+    overlay_pipeline: wgpu::RenderPipeline,
     object_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
     post_layout: wgpu::BindGroupLayout,
     depth_layout: wgpu::BindGroupLayout,
+    overlay_layout: wgpu::BindGroupLayout,
     shadow_bind_group: wgpu::BindGroup,
     frame_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
@@ -341,6 +390,10 @@ pub struct Renderer {
     jitter_index: u32,
     /// The diagnostic view selected by `THERMIK_DEBUG`.
     debug: DebugView,
+    /// Per-pass durations, from GPU timestamps or from CPU encode time.
+    timer: PassTimer,
+    /// Font and quads, created only when the panel is actually shown.
+    overlay_resources: Option<OverlayResources>,
 }
 
 impl Renderer {
@@ -370,11 +423,21 @@ impl Renderer {
             .await
             .map_err(RendererError::Adapter)?;
 
-        // A feature is requested when a pass needs it, not in advance.
+        // Encoder-level timestamp writes need both features. An adapter that only advertises
+        // TIMESTAMP_QUERY cannot write a query at all, so asking for it alone would fail on the
+        // first frame without buying a single measurement.
+        let timestamp_features =
+            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        let gpu_timestamps = adapter.features().contains(timestamp_features);
+        let required_features = if gpu_timestamps {
+            timestamp_features
+        } else {
+            wgpu::Features::empty()
+        };
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("thermik"),
-                required_features: wgpu::Features::empty(),
+                required_features,
                 required_limits: wgpu::Limits::default(),
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 memory_hints: wgpu::MemoryHints::default(),
@@ -426,19 +489,11 @@ impl Renderer {
         let shadow_layout = shadow_layout(&device);
         let post_layout = post_layout(&device);
         let depth_layout = depth_layout(&device);
+        let overlay_layout = overlay_layout(&device);
 
-        let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("thermik scene shader"),
-            source: wgpu::ShaderSource::Wgsl(SCENE_SHADER.into()),
-        });
-        let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("thermik post shader"),
-            source: wgpu::ShaderSource::Wgsl(POST_SHADER.into()),
-        });
-        let motion_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("thermik motion shader"),
-            source: wgpu::ShaderSource::Wgsl(MOTION_SHADER.into()),
-        });
+        let scene_shader = shader_module(&device, "thermik scene shader", SCENE_SHADER).await?;
+        let post_shader = shader_module(&device, "thermik post shader", POST_SHADER).await?;
+        let motion_shader = shader_module(&device, "thermik motion shader", MOTION_SHADER).await?;
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("thermik"),
@@ -584,6 +639,51 @@ impl Renderer {
             &depth_pipeline_layout,
         );
 
+        let overlay_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("thermik overlay"),
+                bind_group_layouts: &[Some(&overlay_layout)],
+                immediate_size: 0,
+            });
+        let overlay_shader =
+            shader_module(&device, "thermik overlay shader", OVERLAY_SHADER).await?;
+        let overlay_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("thermik overlay"),
+            layout: Some(&overlay_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &overlay_shader,
+                entry_point: Some("vs_quad"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(crate::overlay::VERTEX_LAYOUT)],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &overlay_shader,
+                entry_point: Some("fs_quad"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::SrcAlpha,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         // The motion pass redraws the geometry with its own vertex stage and tests against the
         // depth the scene pass wrote. It does not write depth: the scene's depth is the truth.
         let motion_pipeline_layout =
@@ -676,6 +776,7 @@ impl Renderer {
             > { instance.create_surface(factory_window.clone()) },
         );
 
+        let timer = PassTimer::new(&device, &queue, gpu_timestamps);
         Ok(Self {
             instance,
             surface,
@@ -693,10 +794,12 @@ impl Renderer {
             motion_pipeline,
             motion_debug_pipeline,
             depth_debug_pipeline,
+            overlay_pipeline,
             object_layout,
             texture_layout,
             post_layout,
             depth_layout,
+            overlay_layout,
             shadow_bind_group,
             frame_buffer,
             frame_bind_group,
@@ -714,6 +817,8 @@ impl Renderer {
             frame_index: 0,
             previous_view_projection: None,
             jitter_index: 0,
+            timer,
+            overlay_resources: None,
         })
     }
 
@@ -784,7 +889,16 @@ impl Renderer {
         material: &MaterialData,
         base_color: Option<&TextureData>,
         metallic_roughness: Option<&TextureData>,
-    ) {
+    ) -> Result<(), RenderError> {
+        // Check before the upload: wgpu reports an oversized texture at submit time, which is a
+        // validation panic rather than a value the caller can show.
+        let limit = self.device.limits().max_texture_dimension_2d;
+        if let Some(data) = base_color {
+            check_texture("base colour", data, limit)?;
+        }
+        if let Some(data) = metallic_roughness {
+            check_texture("metallic-roughness", data, limit)?;
+        }
         let base_color = match base_color {
             Some(data) => texture::create(&self.device, &self.queue, "thermik base colour", data),
             None => texture::create(
@@ -836,13 +950,22 @@ impl Renderer {
                 bind_group,
             },
         );
+        Ok(())
     }
 
-    /// Draws and presents one frame.
-    pub fn render(&mut self, frame: &FrameData<'_>) -> Result<(), RenderError> {
+    /// Draws and presents one frame, recording pass timings into `stats`.
+    ///
+    /// `overlay` carries the panel text; `None` keeps the graph exactly as it was in M4.
+    pub fn render(
+        &mut self,
+        frame: &FrameData<'_>,
+        stats: &mut FrameStats,
+        overlay: Option<&[String]>,
+    ) -> Result<(), RenderError> {
         if self.config.width == 0 || self.config.height == 0 {
             return Ok(());
         }
+        self.timer.begin_frame(stats);
 
         let order = draw_order(frame.items);
         self.ensure_object_capacity(order.len());
@@ -920,72 +1043,12 @@ impl Renderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        let mut graph = RenderGraph::new();
-        if light_space.is_some() {
-            graph.add(PassDesc {
-                name: "shadow",
-                kind: PassKind::Shadow,
-                reads: &[],
-                writes: &[SHADOW_MAP],
-            });
-        }
-        graph.add(PassDesc {
-            name: "scene",
-            kind: PassKind::Scene,
-            reads: &[SHADOW_MAP],
-            writes: &[HDR, DEPTH],
-        });
-        match self.debug {
-            DebugView::Off => {
-                graph.add(PassDesc {
-                    name: "motion",
-                    kind: PassKind::Motion,
-                    reads: &[DEPTH],
-                    writes: &[MOTION],
-                });
-                // The upscale placeholder sits here, before tone mapping: this is the point
-                // where the real upscaler of M7 goes, and it does not need the scene pass to
-                // change.
-                graph.add(PassDesc {
-                    name: "upscale",
-                    kind: PassKind::Upscale,
-                    reads: &[HDR],
-                    writes: &[UPSCALED],
-                });
-                graph.add(PassDesc {
-                    name: "tonemap",
-                    kind: PassKind::Tonemap,
-                    reads: &[UPSCALED],
-                    writes: &[SURFACE],
-                });
-            }
-            // The debug views are passes of their own that replace the final image, not branches
-            // inside the scene shader. That is what proves the graph is real.
-            DebugView::Motion => {
-                graph.add(PassDesc {
-                    name: "motion",
-                    kind: PassKind::Motion,
-                    reads: &[DEPTH],
-                    writes: &[MOTION],
-                });
-                graph.add(PassDesc {
-                    name: "motion debug",
-                    kind: PassKind::DebugMotion,
-                    reads: &[MOTION],
-                    writes: &[SURFACE],
-                });
-            }
-            DebugView::Depth => {
-                graph.add(PassDesc {
-                    name: "depth debug",
-                    kind: PassKind::DebugDepth,
-                    reads: &[DEPTH],
-                    writes: &[SURFACE],
-                });
-            }
-        }
-
-        let descs = transient_descs(self.render_size, (self.config.width, self.config.height));
+        let graph = frame_graph(self.debug, overlay.is_some(), light_space.is_some());
+        let descs = transient_descs(
+            self.render_size,
+            (self.config.width, self.config.height),
+            overlay.is_some(),
+        );
         let ordered = graph
             .order(&[SURFACE, SHADOW_MAP], &descs)
             .map_err(RenderError::Graph)?;
@@ -1036,6 +1099,27 @@ impl Renderer {
             &self.post_buffer,
             &views[&DEPTH],
         );
+        let final_target = if overlay.is_some() { COMPOSED } else { SURFACE };
+        let overlay_bind = if overlay.is_some() {
+            if self.overlay_resources.is_none() {
+                self.overlay_resources = Some(OverlayResources::new(&self.device, &self.queue));
+            }
+            let atlas_view = self
+                .overlay_resources
+                .as_ref()
+                .expect("overlay resources were just created")
+                .atlas_view();
+            Some(overlay_bind_group(
+                &self.device,
+                &self.overlay_layout,
+                &self.post_buffer,
+                &views[&COMPOSED],
+                atlas_view,
+                &self.sampler,
+            ))
+        } else {
+            None
+        };
 
         let mut encoder = self
             .device
@@ -1043,49 +1127,106 @@ impl Renderer {
                 label: Some("thermik frame"),
             });
 
+        let mut draw_call_count = 0usize;
         for index in ordered {
             let pass = graph.pass(index);
+            self.timer.begin_pass(pass.name, &mut encoder);
             match pass.kind {
-                PassKind::Shadow => self.encode_shadow(&mut encoder, &order),
+                PassKind::Shadow => {
+                    self.encode_shadow(&mut encoder, &order);
+                    draw_call_count += order.len();
+                }
                 PassKind::Scene => {
-                    self.encode_scene(&mut encoder, &views[&HDR], &views[&DEPTH], &order)
+                    self.encode_scene(&mut encoder, &views[&HDR], &views[&DEPTH], &order);
+                    draw_call_count += order.len();
                 }
                 PassKind::Motion => {
-                    self.encode_motion(&mut encoder, &views[&MOTION], &views[&DEPTH], &order)
+                    self.encode_motion(&mut encoder, &views[&MOTION], &views[&DEPTH], &order);
+                    draw_call_count += order.len();
                 }
-                PassKind::Upscale => self.encode_fullscreen(
-                    &mut encoder,
-                    "thermik upscale",
-                    &self.upscale_pipeline,
-                    &views[&UPSCALED],
-                    &upscale_bind,
-                ),
-                PassKind::Tonemap => self.encode_fullscreen(
-                    &mut encoder,
-                    "thermik tonemap",
-                    &self.tonemap_pipeline,
-                    &views[&SURFACE],
-                    &tonemap_bind,
-                ),
-                PassKind::DebugMotion => self.encode_fullscreen(
-                    &mut encoder,
-                    "thermik motion debug",
-                    &self.motion_debug_pipeline,
-                    &views[&SURFACE],
-                    &motion_debug_bind,
-                ),
-                PassKind::DebugDepth => self.encode_fullscreen(
-                    &mut encoder,
-                    "thermik depth debug",
-                    &self.depth_debug_pipeline,
-                    &views[&SURFACE],
-                    &depth_debug_bind,
-                ),
+                PassKind::Upscale => {
+                    self.encode_fullscreen(
+                        &mut encoder,
+                        "thermik upscale",
+                        &self.upscale_pipeline,
+                        &views[&UPSCALED],
+                        &upscale_bind,
+                    );
+                    draw_call_count += 1;
+                }
+                PassKind::Tonemap => {
+                    self.encode_fullscreen(
+                        &mut encoder,
+                        "thermik tonemap",
+                        &self.tonemap_pipeline,
+                        &views[&final_target],
+                        &tonemap_bind,
+                    );
+                    draw_call_count += 1;
+                }
+                PassKind::DebugMotion => {
+                    self.encode_fullscreen(
+                        &mut encoder,
+                        "thermik motion debug",
+                        &self.motion_debug_pipeline,
+                        &views[&final_target],
+                        &motion_debug_bind,
+                    );
+                    draw_call_count += 1;
+                }
+                PassKind::DebugDepth => {
+                    self.encode_fullscreen(
+                        &mut encoder,
+                        "thermik depth debug",
+                        &self.depth_debug_pipeline,
+                        &views[&final_target],
+                        &depth_debug_bind,
+                    );
+                    draw_call_count += 1;
+                }
+                PassKind::Overlay => {
+                    let lines = overlay.expect("the overlay pass only exists with text");
+                    let resources = self
+                        .overlay_resources
+                        .as_ref()
+                        .expect("overlay resources were created");
+                    resources.encode(
+                        &mut encoder,
+                        crate::overlay::OverlayDraw {
+                            pipeline: &self.overlay_pipeline,
+                            queue: &self.queue,
+                            target: &views[&SURFACE],
+                            lines,
+                            output_size: (self.config.width, self.config.height),
+                            bind_group: overlay_bind.as_ref().expect("overlay bind group exists"),
+                        },
+                    );
+                    draw_call_count += 1;
+                }
             }
+            self.timer.end_pass(stats, &mut encoder);
         }
-
+        self.timer.finish(&mut encoder);
         self.queue.submit(Some(encoder.finish()));
+        self.timer.after_submit(&self.device);
         self.queue.present(frame_texture);
+
+        let triangle_count = order
+            .iter()
+            .filter_map(|item| self.meshes.get(&item.mesh))
+            .map(|mesh| mesh.index_count as usize / 3)
+            .sum();
+        stats.set_counts(FrameCounts {
+            draw_call_count,
+            object_count: order.len(),
+            triangle_count,
+            point_light_count: frame.lights.points.len().min(MAX_POINT_LIGHTS),
+            frame_scale: self.scale,
+            render_width: self.render_size.0,
+            render_height: self.render_size.1,
+            output_width: self.config.width,
+            output_height: self.config.height,
+        });
 
         for item in &order {
             self.history
@@ -1266,10 +1407,131 @@ impl Renderer {
     }
 }
 
+/// Finds the first line number in a shader compiler message.
+fn shader_error_line(detail: &str) -> Option<u32> {
+    let parse_after = |marker: &str| -> Option<u32> {
+        let start = detail.find(marker)? + marker.len();
+        let digits: String = detail[start..]
+            .chars()
+            .skip_while(|ch| !ch.is_ascii_digit())
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect();
+        digits.parse().ok()
+    };
+    parse_after("wgsl:").or_else(|| parse_after("line").or_else(|| parse_after(":")))
+}
+
+/// Turns a WGSL compiler message into an error that answers what, why and what to do.
+///
+/// The line is taken from the compiler output, not guessed: when the output has no line, the
+/// message says so instead of inventing one.
+pub fn format_shader_error(label: &str, detail: &str) -> String {
+    match shader_error_line(detail) {
+        Some(line) => format!(
+            "the shader `{label}` failed to compile at line {line}: {detail}.\n\
+             The WGSL compiler rejected that line, so no pipeline could be built.\n\
+             What to do: fix line {line} of the shader and restart the application."
+        ),
+        None => format!(
+            "the shader `{label}` failed to compile: {detail}.\n\
+             The WGSL compiler rejected the source, but its output has no line number.\n\
+             What to do: read the compiler output above and fix the reported source."
+        ),
+    }
+}
+
+/// Whether an image fits the device's 2D texture limit.
+///
+/// Checking before upload turns a driver validation panic into a value the caller can report.
+pub fn texture_dimensions_fit(width: u32, height: u32, max_dimension: u32) -> bool {
+    width > 0 && height > 0 && width <= max_dimension && height <= max_dimension
+}
+
+/// The graph of one frame, in both its plain and its overlay form.
+///
+/// Building it in a pure function lets the input and output declarations be checked without a
+/// device: a pass that reads a target nobody writes fails the same way in a test as in a frame.
+fn frame_graph(debug: DebugView, overlay: bool, has_sun: bool) -> RenderGraph {
+    let mut graph = RenderGraph::new();
+    if has_sun {
+        graph.add(PassDesc {
+            name: "shadow",
+            kind: PassKind::Shadow,
+            reads: &[],
+            writes: &[SHADOW_MAP],
+        });
+    }
+    graph.add(PassDesc {
+        name: "scene",
+        kind: PassKind::Scene,
+        reads: &[SHADOW_MAP],
+        writes: &[HDR, DEPTH],
+    });
+    // The final pass writes COMPOSED when the panel is shown, so the overlay can sample linear
+    // colour and the surface still receives exactly one hardware encode and one dither.
+    let final_target: &'static [ResourceId] = if overlay { &[COMPOSED] } else { &[SURFACE] };
+    match debug {
+        DebugView::Off => {
+            graph.add(PassDesc {
+                name: "motion",
+                kind: PassKind::Motion,
+                reads: &[DEPTH],
+                writes: &[MOTION],
+            });
+            // The upscale placeholder sits here, before tone mapping: this is the point where
+            // the real upscaler of M7 goes, and it does not need the scene pass to change.
+            graph.add(PassDesc {
+                name: "upscale",
+                kind: PassKind::Upscale,
+                reads: &[HDR],
+                writes: &[UPSCALED],
+            });
+            graph.add(PassDesc {
+                name: "tonemap",
+                kind: PassKind::Tonemap,
+                reads: &[UPSCALED],
+                writes: final_target,
+            });
+        }
+        DebugView::Motion => {
+            graph.add(PassDesc {
+                name: "motion",
+                kind: PassKind::Motion,
+                reads: &[DEPTH],
+                writes: &[MOTION],
+            });
+            graph.add(PassDesc {
+                name: "motion debug",
+                kind: PassKind::DebugMotion,
+                reads: &[MOTION],
+                writes: final_target,
+            });
+        }
+        DebugView::Depth => {
+            graph.add(PassDesc {
+                name: "depth debug",
+                kind: PassKind::DebugDepth,
+                reads: &[DEPTH],
+                writes: final_target,
+            });
+        }
+    }
+    if overlay {
+        graph.add(PassDesc {
+            name: "overlay",
+            kind: PassKind::Overlay,
+            reads: &[COMPOSED],
+            writes: &[SURFACE],
+        });
+    }
+    graph
+}
+
 /// The transient targets of one frame: scene targets at render size, the upscale at output size.
 fn transient_descs(
     render_size: (u32, u32),
     output_size: (u32, u32),
+    overlay: bool,
 ) -> HashMap<ResourceId, TextureDesc> {
     let (render_width, render_height) = render_size;
     let scene_color = TextureDesc {
@@ -1307,6 +1569,18 @@ fn transient_descs(
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         },
     );
+    if overlay {
+        descs.insert(
+            COMPOSED,
+            TextureDesc {
+                width: output_size.0,
+                height: output_size.1,
+                format: HDR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+            },
+        );
+    }
     descs
 }
 
@@ -1489,6 +1763,76 @@ fn depth_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
+/// Rejects an image larger than the device limit before a GPU allocation is attempted.
+fn check_texture(label: &'static str, data: &TextureData, limit: u32) -> Result<(), RenderError> {
+    if texture_dimensions_fit(data.width, data.height, limit) {
+        return Ok(());
+    }
+    Err(RenderError::TextureTooLarge {
+        label,
+        width: data.width,
+        height: data.height,
+        limit,
+    })
+}
+
+/// Creates a shader module inside an error scope so a bad WGSL file cannot abort the process.
+async fn shader_module(
+    device: &wgpu::Device,
+    label: &'static str,
+    source: &str,
+) -> Result<wgpu::ShaderModule, RendererError> {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    if let Some(error) = scope.pop().await {
+        return Err(RendererError::Shader {
+            label,
+            detail: error.to_string(),
+        });
+    }
+    Ok(module)
+}
+
+fn overlay_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let texture = |binding: u32| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("thermik overlay"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                // The vertex stage converts pixel coordinates with the output size.
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            texture(1),
+            texture(2),
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    })
+}
+
 fn post_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -1510,6 +1854,38 @@ fn post_bind_group(
             },
             wgpu::BindGroupEntry {
                 binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+fn overlay_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buffer: &wgpu::Buffer,
+    composed_view: &wgpu::TextureView,
+    atlas_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("thermik overlay"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(composed_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(atlas_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
                 resource: wgpu::BindingResource::Sampler(sampler),
             },
         ],
@@ -2157,5 +2533,107 @@ mod tests {
         .to_string();
         assert!(message.contains("tonemap"));
         assert!(message.contains("hdr"));
+    }
+
+    fn ordered_names(debug: DebugView, overlay: bool) -> Vec<&'static str> {
+        let graph = frame_graph(debug, overlay, true);
+        let descs = transient_descs((640, 360), (1280, 720), overlay);
+        let order = graph
+            .order(&[SURFACE, SHADOW_MAP], &descs)
+            .expect("both graph forms are valid");
+        order.iter().map(|&index| graph.pass(index).name).collect()
+    }
+
+    #[test]
+    fn the_plain_graph_writes_the_surface_directly() {
+        let names = ordered_names(DebugView::Off, false);
+        assert_eq!(
+            names,
+            vec!["shadow", "scene", "motion", "upscale", "tonemap"]
+        );
+        let descs = transient_descs((640, 360), (1280, 720), false);
+        assert!(!descs.contains_key(&COMPOSED));
+    }
+
+    #[test]
+    fn the_overlay_graph_composes_first_and_orders_the_overlay_last() {
+        let names = ordered_names(DebugView::Off, true);
+        assert_eq!(
+            names,
+            vec!["shadow", "scene", "motion", "upscale", "tonemap", "overlay"]
+        );
+        let descs = transient_descs((640, 360), (1280, 720), true);
+        let composed = descs
+            .get(&COMPOSED)
+            .expect("the panel has a composed target");
+        assert_eq!(composed.format, HDR_FORMAT);
+        assert_eq!((composed.width, composed.height), (1280, 720));
+    }
+
+    #[test]
+    fn a_shader_error_names_the_line_and_the_next_step() {
+        let message = format_shader_error(
+            "scene shader",
+            "Shader validation error: wgsl:14:5: unknown identifier `colour`",
+        );
+        assert!(message.contains("line 14"));
+        assert!(message.contains("scene shader"));
+        assert!(message.contains("The WGSL compiler rejected"));
+        assert!(message.contains("What to do: fix line 14"));
+    }
+
+    #[test]
+    fn a_shader_error_without_a_line_does_not_invent_one() {
+        let message = format_shader_error("post shader", "compiler gave no location");
+        assert!(!message.contains("at line "));
+        assert!(message.contains("no line number"));
+        assert!(message.contains("What to do"));
+    }
+
+    #[test]
+    fn the_texture_limit_is_checked_before_upload() {
+        assert!(texture_dimensions_fit(4096, 4096, 8192));
+        assert!(!texture_dimensions_fit(8193, 1, 8192));
+        assert!(!texture_dimensions_fit(1, 8193, 8192));
+        assert!(!texture_dimensions_fit(0, 1, 8192));
+    }
+
+    #[test]
+    fn an_oversized_texture_message_names_size_and_limit() {
+        let message = RenderError::TextureTooLarge {
+            label: "base colour",
+            width: 9000,
+            height: 7000,
+            limit: 8192,
+        }
+        .to_string();
+        assert!(message.contains("9000 by 7000"));
+        assert!(message.contains("8192"));
+        assert!(message.contains("What to do"));
+    }
+
+    #[test]
+    fn an_unsupported_surface_format_answer_has_all_three_parts() {
+        let message = RendererError::NoSrgbFormat.to_string();
+        assert!(message.contains("no sRGB format"));
+        assert!(message.contains("cannot be encoded exactly once"));
+        assert!(message.contains("What to do"));
+
+        let message = RendererError::NoFormat.to_string();
+        assert!(message.contains("no texture format"));
+        assert!(message.contains("nothing can be drawn"));
+        assert!(message.contains("What to do"));
+    }
+
+    #[test]
+    fn both_debug_views_validate_with_the_overlay() {
+        assert_eq!(
+            ordered_names(DebugView::Motion, true).last(),
+            Some(&"overlay")
+        );
+        assert_eq!(
+            ordered_names(DebugView::Depth, true).last(),
+            Some(&"overlay")
+        );
     }
 }

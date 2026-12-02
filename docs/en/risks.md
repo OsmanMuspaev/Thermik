@@ -37,6 +37,7 @@ affects, in the same pull request.
 | 6 | Reference engine for comparison (for example Bevy) | [Metrics](metrics.md) targets | Open |
 | 7 | Threshold values for metrics | Exit criteria of stages 7 and 8 | Open, after the first measurements |
 | 8 | Experience level in Rust and graphics | How detailed stages 1–3 are documented | Open |
+| 9 | Can the overlay overhead be measured with a presented window on this machine? | Confirming the 1 ms limit of M5 under vertical sync | **Open.** Three attempts ended inside the discarded first second after the display locked; the recorded 0.01 ms is a difference of full frame time measured without vertical sync, with the caveat next to the number in [metrics](metrics.md#recorded-measurements). |
 
 ### How to close an open question
 

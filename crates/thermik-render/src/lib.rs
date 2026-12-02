@@ -5,13 +5,16 @@
 //! runs through a small render graph, so passes declare their targets and an upscaler has a
 //! place to be inserted.
 
+mod font;
 mod graph;
 mod jitter;
+mod overlay;
 mod renderer;
 mod texture;
+mod timing;
 
 pub use graph::GraphError;
 pub use renderer::{
-    DirectionalLightItem, DrawItem, FrameData, Lights, PointLightItem, RenderError, Renderer,
-    RendererError, MAX_POINT_LIGHTS,
+    format_shader_error, texture_dimensions_fit, DirectionalLightItem, DrawItem, FrameData, Lights,
+    PointLightItem, RenderError, Renderer, RendererError, MAX_POINT_LIGHTS,
 };

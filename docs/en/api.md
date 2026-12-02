@@ -3,7 +3,7 @@
 **English** · [Русский](../ru/api.md)
 
 The goal: the fewest lines for typical tasks. This page describes the API as it exists in
-v0.3.0; names may still change until v1.
+v0.5.0; names may still change until v1.
 
 ## Shape
 
@@ -28,7 +28,7 @@ than a choice.
 The same program is `crates/thermik/examples/load_model.rs`: ten non-empty, non-comment lines.
 The number is measured in [metrics](metrics.md), not promised.
 
-## What v0.3.0 contains
+## What v0.5.0 contains
 
 | Call | What it does |
 | --- | --- |
@@ -54,7 +54,16 @@ The number is measured in [metrics](metrics.md), not promised.
 | `.run()` | Loads the assets, opens the window and runs until it closes |
 
 One sun and up to eight point lights reach the shader. Further point lights are ignored rather
-than silently shifting the uniform data, and several suns are not supported in v0.3.0.
+than silently shifting the uniform data, and several suns are not supported in v0.5.0.
+
+**F3** toggles the diagnostics panel; it is off at startup. No build call is involved, so the
+example above stays ten lines. `THERMIK_OVERLAY=1` starts with the panel open, which is how the
+benchmark in [metrics](metrics.md#recorded-measurements) takes its A/B runs. The panel shows the
+four CPU frame stages, the full frame interval, every graph pass with its `gpu` or `cpu encode`
+source, draw calls, objects, triangles, point lights, the render scale and sizes, the honest
+automation state `off - M6 not in this build`, and advice lines derived from those numbers. It is
+a pass of the render graph, not a branch in the scene shader, and it uses an in-tree 5 by 7 ASCII
+atlas. See [features](features.md#why-is-it-slow-overlay).
 
 `thermik::prelude` brings `App`, `model`, `camera`, `light`, `Error` and `Result` in one line.
 Nothing in the prelude requires another crate to be named.
